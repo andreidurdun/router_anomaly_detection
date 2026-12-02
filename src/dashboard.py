@@ -5,18 +5,19 @@ oui_router_dashboard.py  —  multi-experiment anomaly dashboard
 One Streamlit app, several experiment pages (picked in the sidebar), each reading
 its own results folder under <project>/results/.  dashboard.py is NOT touched.
 
-Pages
-  • OUI × Router — windows            : oui_router_anomaly.py
-        results/oui_router/<tag>/window_scores.csv, series_summary.csv
-        + oui_windows parquet for the channel signal (per-window KDE & KL)
-  • KL anomaly — flows               : anomaly_kl.py
-        results/anomaly_kl/<run>/scores.csv, anomalous_flows.csv, regions.csv,
-        region_summary.csv, run_config.json   (embedding map from pc1/pc2)
-  • KDE anomaly — flows              : kde_anomaly.py
-        results/kde/<run>/scores.csv, anomalous_flows.csv, regions.csv, run_config.json
-  • KL OUI anomaly — flows           : per-split KL-OUI permutation experiment
-        results/anomaly_kl_oui/<run>/split*/scores_all.csv (+ summary.txt per split;
-        known_manufacturer/ and randomized_mac/ are sub-category folders — randomized_mac is empty)
+Pages (sidebar: "What do you want to look at?" -> method)
+  ① Connections (flows) — three identical pages (shared layout):
+      • KL — distribution distance     : anomaly_kl.py      results/anomaly_kl/<run>/scores.csv, anomalous_flows.csv,
+                                                             nearest_reference.csv, run_config.json
+      • KDE — density                  : kde_anomaly.py     results/kde/<run>/scores.csv, anomalous_flows.csv,
+                                                             nearest_normal.csv, run_config.json
+      • KL per device maker (OUI)      : anomaly_kl_oui     results/anomaly_kl_oui/<run>/split*/scores_all.csv (+ summary.txt)
+  ② Device-maker traffic (windows)     : oui_router_anomaly.py  results/oui_router/<tag>/window_scores.csv,
+                                         series_summary.csv + oui_windows parquet (per-window KDE & KL)
+  ③ Forecasting (sliding-window)       : forecast_sliding_anomaly.py  results/sliding/<rep>/<conn>/<target>/...
+
+OUI -> vendor names: IEEE registry bundled with `netaddr` (offline) + optional overrides CSV
+($OUI_VENDOR_CSV, default <project>/data/oui_vendors.csv, columns: oui,vendor).
 
 Device detection (results/device_detection, check_random_oui.py) is NOT included.
 
@@ -28,8 +29,10 @@ RUN
 """
 import glob
 import json
+import functools
 import math
 import os
+import re
 
 import numpy as np
 import pandas as pd
@@ -51,6 +54,14 @@ def fragment(fn):
     return _FRAGMENT(fn) if _FRAGMENT else fn
 
 st.set_page_config(layout="wide")
+# let wide charts (the many-column grids rendered with show_scroll(fig, fit=False)) scroll sideways
+# instead of being squeezed into the page width.
+st.markdown(
+    "<style>"
+    "div[data-testid='stPlotlyChart']{overflow-x:auto;overflow-y:hidden;}"
+    # keep the Plotly zoom/pan toolbar always visible (some Streamlit versions fade it until hover)
+    ".modebar,.modebar-container{opacity:1 !important;}"
+    "</style>", unsafe_allow_html=True)
 
 # ----------------------------------------------------------------------------
 # Project paths (all overridable in the sidebar)
@@ -116,36 +127,359 @@ plot_theme = st.sidebar.radio("Plot theme", theme_options, horizontal=True, inde
 theme_name = detected if plot_theme == "Auto" else plot_theme.lower()
 TH = THEMES[theme_name]
 FONT = dict(color=TH["fg"], size=10)
+# A clearly-visible fill for the forecast prediction interval (the old shade was too faint to see).
+PI_FILL = "rgba(255,162,58,0.22)" if theme_name == "dark" else "rgba(255,127,14,0.16)"
+PI_EDGE = "rgba(255,162,58,0.55)" if theme_name == "dark" else "rgba(255,127,14,0.5)"
+# KDE ∩ KL window highlight on the full-resolution plot — vivid red band + a solid red frame (chenar)
+HILITE_LINE = "#ff2b2b"                 # the window's own line, in strong red
+HILITE_FILL = "rgba(255,43,43,0.16)"    # red shaded band behind it
+HILITE_EDGE = "#ff2b2b"                 # red outline framing the band
+# forecast windows: context (past bins the model sees) vs horizon (bins it predicts) — neutral, never red
+CTX_FILL = "rgba(150,160,175,0.14)" if theme_name == "dark" else "rgba(120,130,145,0.12)"
+CTX_LEG = "rgba(150,160,175,0.55)"
+HZ_FILL = "rgba(255,162,58,0.16)" if theme_name == "dark" else "rgba(255,127,14,0.12)"
+HZ_LEG = "rgba(255,162,58,0.7)"
+HZ_EDGE = "rgba(255,162,58,0.9)" if theme_name == "dark" else "rgba(255,127,14,0.9)"
+# Zoom/pan toolbar styling — the default icons are near-invisible on a dark background, so colour
+# them for contrast and keep the bar always shown (see show_scroll / show + the CSS below).
+MODEBAR = dict(orientation="h", bgcolor="rgba(0,0,0,0)",
+               color=TH["fg"], activecolor=TH["kl"])
+PLOT_CFG = {"displaylogo": False, "displayModeBar": True}
+BUILD_TAG = "2026-12-02e"   # bump each delivery so you can confirm the running app is the new code
+# What each page shows when it opens (conn_id prefix; falls back to the first item if not in the run).
+DEFAULT_PICK = {
+    "kl": "d62e8cdf9a60_61923_179103731",
+    "kde": "cc8f82e759c1_243_17916855726",
+    "kloui": "cc8f82e759c1_243_17916855726",
+}
+DEFAULT_FORECAST_SERIES = ("d62e8cdf9a60_147062_1791180733422", "packet_count")   # (connection, target)
+DEFAULT_N_NORMALS = 10
+
+
+def _cfg(scroll=None):
+    c = dict(PLOT_CFG)
+    c["scrollZoom"] = bool(st.session_state.get("_scrollzoom", False)) if scroll is None else scroll
+    return c
+
+
+def _style_modebar(fig):
+    try:
+        fig.update_layout(modebar=MODEBAR)
+    except Exception:
+        pass
+    return fig
+
+
+def _zoom_frame_html(inner, w, h, view_h):
+    """Wrap a wide chart in a 'Zoom' bar (slider / Fit / 100% / Ctrl·Cmd+scroll) at the top-left, over a
+    scrollable viewport. Lets you shrink a many-column grid to fit the window or zoom into it — the
+    control the dashboard used before the native charts. Pure HTML/JS, rendered via components.html."""
+    css = ("<style>"
+           ".zwrap{font-family:-apple-system,Segoe UI,Roboto,sans-serif;}"
+           ".zbar{display:flex;align-items:center;gap:8px;padding:4px 8px;color:__FG__;font-size:12px;"
+           "background:__BG__;border-bottom:1px solid __GRID__;}"
+           ".zbar input[type=range]{width:150px;accent-color:__ACC__;}"
+           ".zbar button{cursor:pointer;border:1px solid __GRID__;background:transparent;color:__FG__;"
+           "border-radius:4px;padding:1px 9px;font-size:12px;}"
+           ".zbar button:hover{border-color:__FG__;}"
+           ".zbar .hint{opacity:.55;margin-left:4px;}"
+           ".zscroll{overflow:auto;width:100%;height:__VH__px;background:__BG__;}"
+           ".zcontent{transform-origin:top left;}"
+           "</style>")
+    body = ("<div class='zwrap'><div class='zbar'><span>Zoom</span>"
+            "<input id='zr' type='range' min='25' max='300' step='5' value='100'>"
+            "<span id='zp' style='min-width:38px'>100%</span>"
+            "<button id='zf'>Fit</button><button id='z1'>100%</button>"
+            "<span class='hint'>pinch or Ctrl/Cmd + scroll over the plot</span></div>"
+            "<div class='zscroll' id='zs'><div id='zz' style='width:__W__px;height:__H__px;'>"
+            "<div class='zcontent' id='zc' style='width:__W__px;height:__H__px;'>__INNER__</div>"
+            "</div></div></div>"
+            "<script>(function(){var W=__W__,H=__H__,z=1;"
+            "var zc=document.getElementById('zc'),zz=document.getElementById('zz'),"
+            "zs=document.getElementById('zs'),zr=document.getElementById('zr'),zp=document.getElementById('zp');"
+            "function apply(nz){z=Math.max(0.25,Math.min(3,nz));zc.style.transform='scale('+z+')';"
+            "zz.style.width=(W*z)+'px';zz.style.height=(H*z)+'px';"
+            "zp.textContent=Math.round(z*100)+'%';zr.value=Math.round(z*100);}"
+            "zr.addEventListener('input',function(){apply(zr.value/100);});"
+            "document.getElementById('z1').addEventListener('click',function(){apply(1);});"
+            "document.getElementById('zf').addEventListener('click',function(){apply((zs.clientWidth-2)/W);});"
+            "zs.addEventListener('wheel',function(e){if(e.ctrlKey||e.metaKey){e.preventDefault();"
+            "apply(z*(e.deltaY<0?1.1:0.9));}},{passive:false});apply(1);})();</script>")
+    html = css + body
+    for k, v in {"__FG__": TH["fg"], "__BG__": TH["bg"], "__GRID__": TH["grid"], "__ACC__": TH["normal"],
+                 "__VH__": str(int(view_h)), "__W__": str(int(w)), "__H__": str(int(h))}.items():
+        html = html.replace(k, v)
+    return html.replace("__INNER__", inner)   # inner last, so it is never scanned for tokens
+
+
+def _apply_norm(fig, prenorm=False):
+    """Global Normalize-X / Normalize-Y (sidebar): rescale each axis's data to 0–1 so any chart can be
+    read by SHAPE regardless of magnitude or duration. Per-axis, so traces that share an axis (actual /
+    forecast / band) stay aligned; shapes & fixed ranges on a normalized axis are rescaled/cleared too.
+    `prenorm=True` skips figures their own plot function already normalized (the flow grids)."""
+    nx = bool(st.session_state.get("_normx", False))
+    ny = bool(st.session_state.get("_normy", False))
+    if prenorm or not (nx or ny):
+        return fig
+
+    def _tonum(v):
+        a = np.asarray(v)
+        if a.dtype.kind == "M":
+            return a.astype("datetime64[ns]").astype("float64")
+        try:
+            return a.astype("float64")
+        except Exception:
+            return None
+
+    def _scalar(v):
+        if v is None:
+            return None
+        if isinstance(v, (int, float, np.integer, np.floating)):
+            return float(v)
+        try:
+            return float(pd.Timestamp(v).value)      # datetime-like -> ns
+        except Exception:
+            try:
+                return float(v)
+            except Exception:
+                return None
+
+    for which, on in (("x", nx), ("y", ny)):
+        if not on:
+            continue
+        groups = {}
+        for tr in fig.data:
+            v = getattr(tr, which, None)
+            if v is None:
+                continue
+            ax = getattr(tr, which + "axis", None) or which
+            groups.setdefault(ax, []).append(tr)
+        for ax, trs in groups.items():
+            nums = {id(t): _tonum(getattr(t, which)) for t in trs}
+            arrs = [n for n in nums.values() if n is not None and n.size]
+            if not arrs:
+                continue
+            allv = np.concatenate(arrs)
+            allv = allv[np.isfinite(allv)]
+            if allv.size == 0:
+                continue
+            lo, hi = float(allv.min()), float(allv.max())
+            if hi <= lo:
+                continue
+            rng = hi - lo
+            for t in trs:
+                n = nums[id(t)]
+                if n is not None:
+                    setattr(t, which, (n - lo) / rng)
+            for sh in (fig.layout.shapes or []):              # rescale data-coord shapes on this axis
+                if getattr(sh, which + "ref", None) == ax:
+                    for attr in (which + "0", which + "1"):
+                        s = _scalar(getattr(sh, attr, None))
+                        if s is not None:
+                            setattr(sh, attr, (s - lo) / rng)
+            for an in (fig.layout.annotations or []):
+                if getattr(an, which + "ref", None) == ax:
+                    s = _scalar(getattr(an, which, None))
+                    if s is not None:
+                        setattr(an, which, (s - lo) / rng)
+            axid = ("xaxis" if which == "x" else "yaxis") + (ax[1:] if len(ax) > 1 else "")
+            try:                                              # drop fixed range / datetime ticks
+                fig.layout[axid].update(range=None, autorange=True, tickformat=None, type="linear")
+            except Exception:
+                pass
+    return fig
 
 
 # ----------------------------------------------------------------------------
 # Shared: zoomable scroll frame + plotly helper
 # ----------------------------------------------------------------------------
-def show_scroll(fig):
-    # Native Streamlit plotly chart (no iframe). plotly.js is loaded ONCE in the app bundle and the
-    # chart is updated in place on rerun — far faster on interaction than rebuilding an HTML iframe
-    # each time. Zoom/pan via the toolbar and mouse-wheel/pinch (scrollZoom); double-click resets.
+def show_scroll(fig, fit=True, prenorm=False):
+    # fit=True  -> NATIVE Streamlit plotly chart stretched to the page width (fast, updates in place).
+    # fit=False -> the figure keeps its OWN width inside a 'Zoom' frame (slider / Fit / 100% / Ctrl+scroll)
+    #              that can scroll sideways. Needed for the many-column grids (native squeezes them).
+    # "Zoom bar on every chart" (sidebar) forces the Zoom frame for ALL charts so the controls are the
+    # same everywhere; turn it off to get the fast native charts back on the interactive forecast page.
+    if st.session_state.get("_zoomall", True):
+        fit = False
+    _apply_norm(fig, prenorm)       # global Normalize X / Normalize Y (skipped for pre-normalized grids)
+    cfg = _cfg()
+    cfg["responsive"] = bool(fit)
+    _style_modebar(fig)
+    if fit:
+        try:
+            fig.update_layout(autosize=True, width=None)
+        except Exception:
+            pass
+        try:
+            st.plotly_chart(fig, use_container_width=True, theme=None, config=cfg)
+        except TypeError:
+            st.plotly_chart(fig, use_container_width=True, config=cfg)
+        return
+    # wide grid: a 'Zoom' bar (slider / Fit / 100% / Ctrl·Cmd+scroll) over a scrollable viewport, so you
+    # can shrink the whole grid to fit the window or zoom in. plotly.js is loaded from CDN by the
+    # viewer's browser (the dashboard is opened in a normal browser, so this is available).
+    w = int(getattr(fig.layout, "width", None) or 1200)
+    h = int(getattr(fig.layout, "height", None) or 500)
+    inner = fig.to_html(include_plotlyjs="cdn", full_html=False, config=cfg)
+    view_h = min(h, 640)
+    components.html(_zoom_frame_html(inner, w, h, view_h), height=view_h + 48, scrolling=False)
+
+
+def _fmt_dur(td):
+    """Human-readable duration from a Timedelta / timedelta64 (e.g. '2h 35m', '1d 4h')."""
     try:
-        fig.update_layout(autosize=True, width=None)
+        secs = int(float(pd.Timedelta(td).total_seconds()))
     except Exception:
-        pass
-    cfg = {"scrollZoom": True, "displaylogo": False, "responsive": True}
+        return "?"
+    if secs <= 0:
+        return "0m"
+    d, rem = divmod(secs, 86400)
+    h, rem = divmod(rem, 3600)
+    m, _ = divmod(rem, 60)
+    parts = []
+    if d:
+        parts.append(f"{d}d")
+    if h:
+        parts.append(f"{h}h")
+    if m or not parts:
+        parts.append(f"{m}m")
+    return " ".join(parts)
+
+
+def _toggle(label, value=False, help=None, key=None):
+    """Sidebar on/off switch: st.sidebar.toggle when available, else a checkbox (older Streamlit)."""
+    fn = getattr(st.sidebar, "toggle", None) or st.sidebar.checkbox
     try:
-        st.plotly_chart(fig, use_container_width=True, theme=None, config=cfg)
+        return fn(label, value=value, help=help, key=key)
     except TypeError:
-        st.plotly_chart(fig, use_container_width=True, config=cfg)
+        return fn(label, value=value, key=key)
 
 
 def show(fig):
-    try:
-        st.plotly_chart(fig, width="stretch", theme=None)
-    except TypeError:
-        st.plotly_chart(fig, use_container_width=True, theme=None)
+    # route through show_scroll so inspect charts get the same controls (Zoom bar / modebar + normalize)
+    show_scroll(fig)
+
+
+def sync_x(fig):
+    """Link the X zoom/pan of EVERY subplot to the first one: zoom (box, scroll, double-click reset) on any
+    feature and all the other features of the same series follow."""
+    for k in [k for k in fig.layout if k.startswith("xaxis")]:
+        if k != "xaxis":
+            fig.layout[k].matches = "x"
+    return fig
 
 
 def pretty(ch):
     return (ch.replace("packet_count", "pkts").replace("packet_size", "pkt_size")
               .replace("mean_", "avg_").replace("fwd_", "fwd ").replace("bwd_", "bwd "))
+
+
+# ----------------------------------------------------------------------------
+# OUI -> vendor name
+#   1. overrides CSV (columns: oui, vendor) — for local names / corrections; path in $OUI_VENDOR_CSV,
+#      default <project>/data/oui_vendors.csv (optional)
+#   2. the IEEE registry bundled with the `netaddr` package (offline, no network needed)
+#   3. locally-administered MACs -> "randomized MAC"; anything else -> "unknown vendor"
+# ----------------------------------------------------------------------------
+OUI_VENDOR_CSV = os.environ.get("OUI_VENDOR_CSV") or os.path.join(PROJECT_ROOT, "data", "oui_vendors.csv")
+try:
+    from netaddr import OUI as _NetaddrOUI
+    _HAVE_NETADDR = True
+except Exception:          # netaddr not installed -> overrides CSV + randomized detection only
+    _NetaddrOUI = None
+    _HAVE_NETADDR = False
+_VENDOR_SUFFIXES = re.compile(
+    r"[,.]?\s+(inc|inc\.|incorporated|corp|corp\.|corporation|co\.?,? ?ltd\.?|co\.|ltd\.?|limited|llc|"
+    r"gmbh|s\.?a\.?|s\.?p\.?a\.?|b\.?v\.?|ag|plc|technology|technologies|electronics|international)\.?$",
+    re.IGNORECASE)
+
+
+def _norm_oui(o):
+    """'B8:27:EB', 'b8-27-eb', 'b827eb', 'b8:27:eb:12:34:56' -> 'B827EB' (first 3 bytes), else ''."""
+    s = re.sub(r"[^0-9A-Fa-f]", "", str(o or ""))
+    return s[:6].upper() if len(s) >= 6 else ""
+
+
+@st.cache_data(show_spinner=False)
+def _vendor_overrides(path):
+    if not path or not os.path.exists(path):
+        return {}
+    try:
+        d = pd.read_csv(path, dtype=str)
+        oc = next((c for c in d.columns if c.lower() in ("oui", "prefix", "mac_prefix", "assignment")), d.columns[0])
+        vc = next((c for c in d.columns if c.lower() in ("vendor", "name", "organization", "org",
+                                                          "organization name", "manufacturer")), d.columns[-1])
+        return {_norm_oui(o): str(v).strip() for o, v in zip(d[oc], d[vc]) if _norm_oui(o) and str(v).strip()}
+    except Exception:
+        return {}
+
+
+def _short_vendor(name, maxlen=28):
+    """Trim legal suffixes so labels stay short: 'Raspberry Pi Foundation' stays, 'Google, Inc.' -> 'Google'."""
+    n = str(name).strip()
+    for _ in range(3):
+        n2 = _VENDOR_SUFFIXES.sub("", n).strip(" ,.")
+        if n2 == n:
+            break
+        n = n2
+    return n if len(n) <= maxlen else n[:maxlen - 1] + "…"
+
+
+@functools.lru_cache(maxsize=200_000)
+def oui_vendor(oui, short=True):
+    """Vendor (manufacturer) name for an OUI / MAC prefix. Never raises."""
+    key = _norm_oui(oui)
+    if not key:
+        return ""
+    ov = _vendor_overrides(OUI_VENDOR_CSV)
+    if key in ov:
+        return ov[key]
+    if int(key[:2], 16) & 0b10:          # locally-administered bit -> randomized / private MAC
+        return "randomized MAC"
+    if _HAVE_NETADDR:
+        try:
+            org = _NetaddrOUI(key).registration().org
+            return _short_vendor(org) if short else str(org)
+        except Exception:
+            pass
+    return "unknown vendor"
+
+
+def oui_label(oui):
+    """'b8:27:eb · Raspberry Pi Foundation' (or just the OUI if no vendor can be derived)."""
+    v = oui_vendor(oui)
+    return f"{oui} · {v}" if v else str(oui)
+
+
+def oui_in_name(name):
+    """The OUI token of a series name like '22101113e3ce_b8:27:eb_in' (oui-router forecast series), else ''.
+    Only a token of exactly 3 bytes counts, so router ids / flow ids never match."""
+    for tok in str(name).split("_"):
+        if len(re.sub(r"[^0-9A-Fa-f]", "", tok)) == 6 and re.fullmatch(r"[0-9A-Fa-f:.\-]+", tok):
+            return tok
+    return ""
+
+
+def vendor_in_name(name):
+    tok = oui_in_name(name)
+    return oui_vendor(tok) if tok else ""
+
+
+def add_vendor_col(df, oui_col="oui", name="vendor"):
+    """Insert a vendor column right after the OUI column (no-op if there is no OUI column)."""
+    if df is None or oui_col not in getattr(df, "columns", []):
+        return df
+    df = df.copy()
+    if name in df.columns:
+        df = df.drop(columns=[name])
+    df.insert(list(df.columns).index(oui_col) + 1, name, map_unique(df[oui_col], oui_vendor))
+    return df
+
+
+def map_unique(series, fn):
+    """series.map(fn) evaluated once per DISTINCT value (OUIs repeat a lot: 100k rows, a few hundred OUIs)."""
+    u = pd.unique(series)
+    return series.map(dict(zip(u, (fn(x) for x in u))))
 
 
 def list_runs(runs_dir, skip=("_filter_cache",)):
@@ -193,72 +527,105 @@ def flag_mask(sc):
     return pd.Series(False, index=sc.index)
 
 
-def emb_map(sc, score_col, id_col, hover_cols, title, max_regions=12):
-    """PCA embedding scatter (pc1 vs pc2): grey normal, red flagged-no-region, colour per region.
-    With many regions, only the largest `max_regions` get a distinct colour + legend entry; the
-    rest are bucketed into one 'other regions' trace so the map stays readable and fast."""
-    if not {"pc1", "pc2"} <= set(sc.columns):
+def score_dist_fig(values, flagged, label, thr=None, thr_label=None, sel=None, sel_label="selected",
+                   title=None, nbins=60, height=330, width=None, flag_color=None, flag_name="possible anomaly"):
+    """Distribution of an anomaly score: normal values (blue) and flagged values (red) as overlaid
+    histograms on the SAME bins, a red rug under the axis so even a single flagged value is visible,
+    a dashed threshold line and a solid marker for the currently selected item.
+    Heavy-tailed positive scores (e.g. D_i spanning several decades) are binned on log10 automatically."""
+    v = pd.to_numeric(pd.Series(values), errors="coerce").to_numpy(dtype=float)
+    f = np.asarray(flagged, dtype=bool) if flagged is not None else np.zeros(len(v), bool)
+    ok = np.isfinite(v)
+    v, f = v[ok], f[ok]
+    if v.size == 0:
         return None
-    flag = flag_mask(sc)
-    reg = sc["region_id"] if "region_id" in sc.columns else pd.Series(-1, index=sc.index)
-    hover = [c for c in [id_col, score_col] + list(hover_cols) if c in sc.columns]
-
-    def cdata(df):
-        return df[hover].to_numpy() if hover else None
-
-    htmpl = "<br>".join([f"%{{customdata[{i}]}}" for i in range(len(hover))]) + "<extra></extra>" if hover else None
+    pos = v[v > 0]
+    use_log = bool(v.size and (v > 0).all() and pos.size > 5 and
+                   np.nanpercentile(pos, 99) / max(np.nanpercentile(pos, 1), 1e-300) > 300)
+    tx = (lambda a: np.log10(a)) if use_log else (lambda a: a)
+    x = tx(v)
+    edges = np.histogram_bin_edges(x, bins=nbins)
+    centers = (edges[:-1] + edges[1:]) / 2
+    width_b = float(edges[1] - edges[0]) if len(edges) > 1 else 1.0
+    hn, _ = np.histogram(x[~f], bins=edges)
+    ha, _ = np.histogram(x[f], bins=edges)
     fig = go.Figure()
-    normal = sc[(~flag) & (reg < 0)]
-    if len(normal):
-        fig.add_trace(go.Scatter(x=normal["pc1"], y=normal["pc2"], mode="markers",
-                                 marker=dict(size=4, color=TH["muted"]), name="normal / reference",
-                                 customdata=cdata(normal), hovertemplate=htmpl))
-    nr = sc[flag & (reg < 0)]
-    if len(nr):
-        fig.add_trace(go.Scatter(x=nr["pc1"], y=nr["pc2"], mode="markers",
-                                 marker=dict(size=7, color=TH["kde"], symbol="circle-open", line=dict(width=1.5)),
-                                 name="flagged (no region)", customdata=cdata(nr), hovertemplate=htmpl))
-    sizes = sc.loc[reg >= 0, "region_id"].value_counts()          # largest regions first
-    ranked = list(sizes.index)
-    top, other = ranked[:max_regions], ranked[max_regions:]
-    for k, r in enumerate(top):
-        g = sc[sc["region_id"] == r]
-        fig.add_trace(go.Scatter(x=g["pc1"], y=g["pc2"], mode="markers",
-                                 marker=dict(size=8, color=REGION_PALETTE[k % len(REGION_PALETTE)]),
-                                 name=f"region {int(r)} (n={len(g)})", customdata=cdata(g), hovertemplate=htmpl))
-    if other:
-        g = sc[sc["region_id"].isin(other)]
-        fig.add_trace(go.Scatter(x=g["pc1"], y=g["pc2"], mode="markers",
-                                 marker=dict(size=6, color=TH["both"], symbol="diamond", opacity=0.7),
-                                 name=f"other regions ({len(other)})", customdata=cdata(g), hovertemplate=htmpl))
-    fig.update_xaxes(title="PC1", showgrid=True, gridcolor=TH["grid"], linecolor=TH["grid"], tickfont=dict(size=9, color=TH["fg"]))
-    fig.update_yaxes(title="PC2", showgrid=True, gridcolor=TH["grid"], linecolor=TH["grid"], tickfont=dict(size=9, color=TH["fg"]))
-    fig.update_layout(height=560, paper_bgcolor=TH["bg"], plot_bgcolor=TH["bg"], font=FONT,
-                      legend=dict(font=dict(size=10)), title=dict(text=title, font=dict(size=12, color=TH["fg"])))
+    fig.add_trace(go.Bar(x=centers, y=hn, width=width_b, marker_color=TH["normal"], opacity=0.75,
+                         name=f"normal ({int((~f).sum()):,})",
+                         hovertemplate="%{y} normal<extra></extra>"))
+    if f.any():
+        fig.add_trace(go.Bar(x=centers, y=ha, width=width_b, marker_color=flag_color or TH["kde"], opacity=0.9,
+                             name=f"{flag_name} ({int(f.sum()):,})",
+                             hovertemplate=f"%{{y}} {flag_name}<extra></extra>"))
+        # rug: one tick per flagged value under the axis (a single anomaly is otherwise an invisible bar)
+        fig.add_trace(go.Scatter(x=x[f], y=np.zeros(int(f.sum())), mode="markers", yaxis="y2",
+                                 marker=dict(symbol="line-ns-open", size=12, color=flag_color or TH["kde"],
+                                             line=dict(width=1.5)),
+                                 showlegend=False, hoverinfo="skip"))
+    shapes, anns = [], []
+    if thr is not None and np.isfinite(thr) and (not use_log or thr > 0):
+        shapes.append(dict(type="line", xref="x", yref="paper", x0=tx(thr), x1=tx(thr), y0=0, y1=1,
+                           line=dict(color=flag_color or TH["kde"], width=1.6, dash="dash")))
+        anns.append(dict(x=tx(thr), y=1, xref="x", yref="paper", yanchor="bottom", showarrow=False,
+                         text=thr_label or "threshold", font=dict(size=10, color=flag_color or TH["kde"])))
+    if sel is not None and np.isfinite(sel) and (not use_log or sel > 0):
+        shapes.append(dict(type="line", xref="x", yref="paper", x0=tx(sel), x1=tx(sel), y0=0, y1=1,
+                           line=dict(color=TH["fg"], width=2)))
+        anns.append(dict(x=tx(sel), y=0.92, xref="x", yref="paper", xanchor="left", showarrow=False,
+                         text=f" ◀ {sel_label}", font=dict(size=10, color=TH["fg"])))
+    xaxis = dict(title=(f"{label}  (log scale)" if use_log else label), showgrid=True, gridcolor=TH["grid"],
+                 linecolor=TH["grid"], tickfont=dict(size=9, color=TH["fg"]))
+    if use_log:
+        k0, k1 = int(np.floor(x.min())), int(np.ceil(x.max()))
+        ks = list(range(k0, k1 + 1))
+        xaxis.update(tickvals=ks, ticktext=[f"1e{k}" for k in ks])
+    fig.update_layout(
+        barmode="overlay", bargap=0, height=height, width=width, shapes=shapes, annotations=anns,
+        xaxis=xaxis,
+        yaxis=dict(title="count", showgrid=True, gridcolor=TH["grid"], linecolor=TH["grid"],
+                   tickfont=dict(size=9, color=TH["fg"]), domain=[0.1, 1]),
+        yaxis2=dict(domain=[0, 0.08], visible=False, range=[-1, 1]),
+        paper_bgcolor=TH["bg"], plot_bgcolor=TH["bg"], font=FONT,
+        margin=dict(l=55, r=20, t=60, b=45),
+        legend=dict(orientation="h", yanchor="bottom", y=1.06, x=0, font=dict(size=10)),
+        title=dict(text=title or f"Distribution of {label}", x=0, xanchor="left", xref="paper",
+                   y=1, yanchor="top", yref="container", pad=dict(t=6), font=dict(size=12, color=TH["fg"])))
     return fig
 
 
-def score_hist(sc, score_col, label):
-    if score_col not in sc.columns:
-        return None
-    s = pd.to_numeric(sc[score_col], errors="coerce").to_numpy()
-    flag = flag_mask(sc)
-    thr = float(np.nanmin(s[flag.to_numpy()])) if flag.any() else None
-    fig = go.Figure()
-    fig.add_trace(go.Histogram(x=s, nbinsx=60, marker_color=TH["normal"]))
+def render_score_distribution(values, flagged, label, thr=None, thr_label=None, sel=None,
+                              sel_label="selected", title=None, flag_color=None, flag_name="possible anomaly"):
+    """Draw the distribution + a one-line summary (where the selected item ranks)."""
+    v = pd.to_numeric(pd.Series(values), errors="coerce")
+    fig = score_dist_fig(v, flagged, label, thr=thr, thr_label=thr_label, sel=sel, sel_label=sel_label,
+                         title=title, flag_color=flag_color, flag_name=flag_name)
+    if fig is None:
+        st.caption(f"No {label} values to plot.")
+        return
+    show(fig)
+    vv = v.dropna().to_numpy()
+    bits = [f"{len(vv):,} values", f"median {np.median(vv):.3g}", f"max {np.max(vv):.3g}"]
     if thr is not None and np.isfinite(thr):
-        fig.add_vline(x=thr, line_width=2, line_dash="dash", line_color=TH["kde"],
-                      annotation_text="anomaly threshold", annotation_font_color=TH["fg"])
-    fig.update_xaxes(title=label, showgrid=True, gridcolor=TH["grid"], linecolor=TH["grid"], tickfont=dict(size=9, color=TH["fg"]))
-    fig.update_yaxes(title="count", showgrid=True, gridcolor=TH["grid"], linecolor=TH["grid"], tickfont=dict(size=9, color=TH["fg"]))
-    fig.update_layout(height=320, paper_bgcolor=TH["bg"], plot_bgcolor=TH["bg"], font=FONT, showlegend=False,
-                      bargap=0.02, title=dict(text=f"Score distribution ({label})", font=dict(size=12, color=TH["fg"])))
-    return fig
+        bits.append(f"{thr_label or 'threshold'} {thr:.3g}")
+    if sel is not None and np.isfinite(sel) and len(vv):
+        pct = 100.0 * float((vv < sel).mean())
+        bits.append(f"**{sel_label}: {sel:.3g} — higher than {pct:.1f}% of values**")
+    st.caption(" · ".join(bits))
 
 
-@st.cache_data(show_spinner=False)
+def fast_read_csv(path, **kw):
+    """pandas.read_csv with the multi-threaded pyarrow parser (several× faster on big results files);
+    falls back to the default parser if pyarrow can't handle the file."""
+    try:
+        return pd.read_csv(path, engine="pyarrow", **kw)
+    except Exception:
+        return pd.read_csv(path, **kw)
+
+
+@st.cache_resource(show_spinner=False)
 def read_csv_cached(path):
-    return pd.read_csv(path) if os.path.exists(path) else pd.DataFrame()
+    # shared read-only frame (cache_data would deserialize a fresh copy on every rerun)
+    return fast_read_csv(path) if os.path.exists(path) else pd.DataFrame()
 
 
 @st.cache_data(show_spinner=False)
@@ -292,11 +659,11 @@ def resolve_flow_parquet(cfg):
 # ----------------------------------------------------------------------------
 # Shared flow helpers (per-flow channel plots for KL / KDE)
 # ----------------------------------------------------------------------------
-@st.cache_data(show_spinner=False)
+@st.cache_resource(show_spinner=False)
 def flow_meta_map(path):
-    """conn_id -> protocol/src_port/dst_port (one row per conn_id). Reads only those columns, so it is
-    cheap even on the big flow parquet; used to annotate the forecast overview."""
-    want = ["conn_id", "protocol", "src_port", "dst_port"]
+    """conn_id -> protocol/src_port/dst_port/oui (one row per conn_id). Reads only those columns, so it is
+    cheap even on the big flow parquet; used to annotate flows and the forecast series (device maker)."""
+    want = ["conn_id", "protocol", "src_port", "dst_port", "oui"]
     try:
         import pyarrow.parquet as pq
         cols = [c for c in want if c in set(pq.ParquetFile(path).schema.names)]
@@ -308,8 +675,10 @@ def flow_meta_map(path):
     return d.drop_duplicates("conn_id").astype({"conn_id": str}).set_index("conn_id")
 
 
-@st.cache_data(show_spinner=False)
+@st.cache_resource(show_spinner=False)
 def load_flow_parquet(path):
+    # cache_resource = ONE shared object: st.cache_data would hand back a deserialized COPY of the whole
+    # (~300 MB) table on every call, i.e. on every rerun. Treat the result as read-only.
     # read ONLY the columns the flow plots use (drops bytes/router/oui/is_iot/conn_direction/has_ech):
     # less I/O + RAM, no change to anything shown. Falls back to all columns if the schema can't be read.
     want = ["conn_id", "datetime", "packet_count", "fwd_packet_count", "bwd_packet_count",
@@ -336,7 +705,20 @@ def load_flow_parquet(path):
     # (object) because it is used in groupby/merge and category dtype changes that behavior.
     for c in df.select_dtypes("float64").columns:
         df[c] = df[c].astype("float32")
-    return df
+    # sorted by flow, so each flow is one contiguous block of rows (see flow_row_index)
+    df["conn_id"] = df["conn_id"].astype(str)
+    return df.sort_values(["conn_id", "datetime"], kind="stable").reset_index(drop=True)
+
+
+@st.cache_resource(show_spinner=False)
+def flow_row_index(path):
+    """conn_id -> (first_row, end_row) in load_flow_parquet(path): a flow is a slice, not a 10M-row scan."""
+    ids = load_flow_parquet(path)["conn_id"].to_numpy()
+    if not len(ids):
+        return {}
+    cut = np.flatnonzero(ids[1:] != ids[:-1]) + 1
+    starts, ends = np.r_[0, cut], np.r_[cut, len(ids)]
+    return dict(zip(ids[starts].tolist(), zip(starts.tolist(), ends.tolist())))
 
 
 @st.cache_data(show_spinner=False)
@@ -344,15 +726,18 @@ def get_flow_frames(parquet_path, cids, channels, bin_freq="1min"):
     """Cached: build per-flow frames for the given conn_ids. Keyed on path + cids + channels + bin
     (all cheap to hash), so it is NOT recomputed on every rerun the way passing the 295 MB DataFrame
     would force. This was the main reason the flow pages reloaded slowly."""
-    return _flow_frames(load_flow_parquet(parquet_path), list(cids), list(channels), bin_freq)
+    df, idx = load_flow_parquet(parquet_path), flow_row_index(parquet_path)
+    return _flow_frames(df, idx, list(cids), list(channels), bin_freq)
 
 
-def _flow_frames(df, cids, channels, bin_freq):
-    cids = [str(c) for c in cids]
-    sub = df[df["conn_id"].astype(str).isin(cids)]
+def _flow_frames(df, idx, cids, channels, bin_freq):
     flows = {}
-    for cid, gg in sub.groupby("conn_id", sort=False):
-        gg = gg.sort_values("datetime").drop_duplicates("datetime", keep="first").set_index("datetime")
+    for cid in dict.fromkeys(str(c) for c in cids):
+        if cid not in idx:
+            continue
+        a, b = idx[cid]
+        gg = df.iloc[a:b]          # already sorted by datetime within the flow
+        gg = gg.drop_duplicates("datetime", keep="first").set_index("datetime")
         full = pd.date_range(gg.index.min(), gg.index.max(), freq=bin_freq)
         for ch in channels:
             if ch == "mean_iat" and ch not in gg.columns and "total_mean_iat" in gg.columns:
@@ -386,11 +771,12 @@ def plot_flow_detail(t, flow, channels, color, holdout=0, ncols=3):
                      nticks=5, tickfont=dict(size=8, color=TH["fg"]))
     fig.update_yaxes(showgrid=True, gridcolor=TH["grid"], linecolor=TH["grid"], tickfont=dict(size=8, color=TH["fg"]))
     fig.update_annotations(font=dict(color=TH["fg"]))
+    dur = _fmt_dur(flow["index"][-1] - flow["index"][0]) if len(flow["index"]) else "?"
     fig.update_layout(height=260 * nrows + 60, margin=dict(l=40, r=20, t=50, b=30),
                       paper_bgcolor=TH["bg"], plot_bgcolor=TH["bg"], font=FONT, hovermode="x unified",
                       title=dict(text=f"{t['tag']} | {flow['protocol']} {flow['src_port']}→{flow['dst_port']} "
-                                      f"| score={t['d']:.3g}", font=dict(size=13, color=TH["fg"])))
-    return fig
+                                      f"| ⏱ {dur} | score={t['d']:.3g}", font=dict(size=13, color=TH["fg"])))
+    return sync_x(fig)          # zoom one channel -> every channel of this flow follows
 
 
 # ============================================================================
@@ -430,8 +816,9 @@ def win_load_summary(run_folder):
     return pd.read_csv(f) if os.path.exists(f) else pd.DataFrame()
 
 
-@st.cache_data(show_spinner=False)
+@st.cache_resource(show_spinner=False)
 def win_load_frames(windows_path, run_folder, channels):
+    # shared read-only object (st.cache_data would deserialize every window of the run on each rerun)
     scores = win_load_scores(run_folder)
     if scores.empty or not os.path.exists(windows_path):
         return {}
@@ -466,58 +853,52 @@ def win_load_frames(windows_path, run_folder, channels):
     return out
 
 
-def win_means(rec, channels):
-    n = len(rec["start"])
-    return {ch: (np.array([float(a.mean()) if a.size else 0.0 for a in rec[ch]]) if ch in rec else np.zeros(n))
-            for ch in channels}
+# windows page: which detector's anomalies to draw.  Colour = WHO flagged the window (always the same):
+#   red = KDE ∩ KL (both) · violet = KDE only · orange = KL only.  The selector only filters WHICH windows show.
+WIN_STYLE = {   # line, band fill, frame
+    "both": (HILITE_LINE, HILITE_FILL, HILITE_EDGE),
+    "kde": ("#a970ff", "rgba(169,112,255,0.16)", "#a970ff"),
+    "kl": ("#ff9f1c", "rgba(255,159,28,0.16)", "#ff9f1c"),
+}
+WIN_NAME = {"both": "KDE ∩ KL (both)", "kde": "KDE only", "kl": "KL only"}
+
+
+def win_flags(frame):
+    """(kde, kl) boolean arrays for a window-scores frame (missing column -> all False)."""
+    n = len(frame)
+    kde = frame["kde_anom"].to_numpy(dtype=bool) if "kde_anom" in frame.columns else np.zeros(n, bool)
+    kl = frame["kl_anom"].to_numpy(dtype=bool) if "kl_anom" in frame.columns else np.zeros(n, bool)
+    return kde, kl
+
+
+def win_shown_mask(kde, kl, sel):
+    """Windows to draw for the selected detectors: 'both' -> KDE∩KL, 'kde' -> every KDE window,
+    'kl' -> every KL window (each detector's anomalies independently of the other)."""
+    kde, kl = np.asarray(kde, bool), np.asarray(kl, bool)
+    m = np.zeros(kde.shape, bool)
+    if "both" in sel:
+        m |= kde & kl
+    if "kde" in sel:
+        m |= kde
+    if "kl" in sel:
+        m |= kl
+    return m
+
+
+def win_cat(kde_j, kl_j):
+    return "both" if (kde_j and kl_j) else ("kde" if kde_j else ("kl" if kl_j else ""))
 
 
 def win_series_label(row):
-    nb = int(row.get("n_both_anom", 0))
-    both_tag = f", ∩ {nb}" if nb else ""
-    return (f"{row['oui']} | {row['router']} | {row['direction']}  "
-            f"[{row.get('n_windows', '?')}w, KDE {int(row.get('n_kde_anom', 0))}, "
-            f"KL {int(row.get('n_kl_anom', 0))}{both_tag}]")
-
-
-def win_plot_profile(rec, ss, channels, row_h=150, col_w=1100):
-    C = len(channels)
-    x = pd.to_datetime(rec["start"])
-    prof = win_means(rec, channels)
-    sidx = ss.set_index(ss["window_id"].astype(str))
-    wids = rec["window_id"]
-    kde = np.array([bool(sidx["kde_anom"].get(w, False)) if "kde_anom" in sidx else False for w in wids])
-    kl = np.array([bool(sidx["kl_anom"].get(w, False)) if "kl_anom" in sidx else False for w in wids])
-    kde_sc = np.array([sidx["kde_score"].get(w, np.nan) if "kde_score" in sidx else np.nan for w in wids])
-    kl_sc = np.array([sidx["kl_D"].get(w, np.nan) if "kl_D" in sidx else np.nan for w in wids])
-    both, kde_only, kl_only = kde & kl, kde & ~kl, kl & ~kde
-    fig = make_subplots(rows=C, cols=1, shared_xaxes=True, subplot_titles=channels, vertical_spacing=0.06)
-    for ci, ch in enumerate(channels):
-        y = prof[ch]
-        fig.add_trace(go.Scatter(x=x, y=y, mode="lines+markers", line=dict(color=TH["normal"], width=1.2),
-                                 marker=dict(size=3), customdata=np.column_stack([kde_sc, kl_sc]),
-                                 hovertemplate="%{x|%m-%d %H:%M}<br>mean=%{y:.4g}"
-                                 "<br>kde=%{customdata[0]:.3f} kl=%{customdata[1]:.3f}<extra></extra>",
-                                 showlegend=False), row=ci + 1, col=1)
-        for mask, color, sym, size, name, grp in [
-            (kde_only, TH["kde"], "circle-open", 9, "KDE only", "kde"),
-            (kl_only, TH["kl"], "x", 12, "KL only", "kl"),
-            (both, TH["both"], "diamond", 11, "KDE ∩ KL", "both")]:
-            if mask.any():
-                fig.add_trace(go.Scatter(x=x[mask], y=y[mask], mode="markers",
-                                         marker=dict(size=size, color=color, symbol=sym, line=dict(width=2)),
-                                         name=name, legendgroup=grp, showlegend=(ci == 0),
-                                         hovertemplate=name + "<br>%{x|%m-%d %H:%M}<extra></extra>"), row=ci + 1, col=1)
-    fig.update_xaxes(showgrid=True, gridcolor=TH["grid"], linecolor=TH["grid"], tickfont=dict(size=8, color=TH["fg"]))
-    fig.update_yaxes(showgrid=True, gridcolor=TH["grid"], linecolor=TH["grid"], tickfont=dict(size=8, color=TH["fg"]), zeroline=False)
-    fig.update_annotations(font=dict(size=11, color=TH["fg"]))
-    fig.update_layout(height=row_h * C + 90, width=col_w, margin=dict(l=55, r=15, t=40, b=30),
-                      paper_bgcolor=TH["bg"], plot_bgcolor=TH["bg"], font=FONT, hovermode="x unified",
-                      legend=dict(orientation="h", yanchor="bottom", y=1.02, x=0, font=dict(size=10)))
-    return fig
+    return (f"{oui_label(row['oui'])} | {row['router']} | {row['direction']}  "
+            f"[{row.get('n_windows', '?')}w · KDE {int(row.get('n_kde_anom', 0))} · "
+            f"KL {int(row.get('n_kl_anom', 0))} · ∩ {int(row.get('n_both_anom', 0))}]")
 
 
 def win_plot_fullres(rec, ss, channels, col_w=1400, row_h=200):
+    """Every window end to end. ALL three kinds of flagged windows are in the figure, each kind as ONE legend
+    entry (framed band + coloured line, toggled together): 'KDE ∩ KL (both)' is ON by default, 'KDE only' and
+    'KL only' start OFF (legend-only) — click them in the legend to show them."""
     C = len(channels)
     step_s = rec.get("step_s") or 1.0
     starts = pd.to_datetime(rec["start"])
@@ -525,50 +906,71 @@ def win_plot_fullres(rec, ss, channels, col_w=1400, row_h=200):
     wids = rec["window_id"]
     kde = np.array([bool(sidx["kde_anom"].get(w, False)) if "kde_anom" in sidx else False for w in wids])
     kl = np.array([bool(sidx["kl_anom"].get(w, False)) if "kl_anom" in sidx else False for w in wids])
+    cats = [win_cat(a, b) for a, b in zip(kde, kl)]
     fig = make_subplots(rows=C, cols=1, shared_xaxes=True, subplot_titles=channels, vertical_spacing=0.07)
-    done = {"kde": False, "kl": False, "both": False}
-    shapes = []   # collected and added once: add_vrect in a loop copies all shapes each call (O(n^2))
-
-    def cat(j):
-        if kde[j] and kl[j]:
-            return "both", TH["both"], TH["shade_both"], "KDE ∩ KL"
-        if kl[j]:
-            return "kl", TH["kl"], TH["shade_kl"], "KL only"
-        return "kde", TH["kde"], TH["shade_kde"], "KDE only"
+    in_legend = set()
 
     for ci, ch in enumerate(channels):
         if ch not in rec:
             continue
-        tts, xs, ys = [], [], []
-        for j, arr in enumerate(rec[ch]):
-            tt = starts[j] + pd.to_timedelta(np.arange(arr.size) * step_s, unit="s")
-            tts.append(tt.values); xs.append(tt.values); ys.append(arr)
-        if not xs:
+        tts = [(starts[j] + pd.to_timedelta(np.arange(a.size) * step_s, unit="s")).values
+               for j, a in enumerate(rec[ch])]
+        if not tts:
             continue
-        fig.add_trace(go.Scatter(x=np.concatenate(xs), y=np.concatenate(ys), mode="lines",
-                                 line=dict(color=TH["normal"], width=0.9),
-                                 hovertemplate="%{x|%m-%d %H:%M}<br>%{y:.4g}<extra></extra>", showlegend=False), row=ci + 1, col=1)
-        for j, arr in enumerate(rec[ch]):
-            if not arr.size or not (kde[j] or kl[j]):
+        allv = np.concatenate([a for a in rec[ch] if a.size]) if any(a.size for a in rec[ch]) else np.zeros(1)
+        lo, hi = float(np.nanmin(allv)), float(np.nanmax(allv))
+        pad = (hi - lo) * 0.06 or 1.0
+        lo, hi = lo - pad, hi + pad            # bands span the full (fixed) y-range of this subplot
+        # 1) framed bands: one trace per kind (all its windows, separated by None) -> legend toggles them
+        for cat in ("kde", "kl", "both"):
+            js = [j for j, c in enumerate(cats) if c == cat and rec[ch][j].size]
+            if not js:
                 continue
-            tt = tts[j]; key, line, band, name = cat(j)
-            ax = "" if ci == 0 else str(ci + 1)
-            shapes.append(dict(type="rect", xref="x" + ax, yref="y" + ax + " domain", x0=tt[0], x1=tt[-1],
-                               y0=0, y1=1, fillcolor=band, line_width=0, layer="below"))
-            fig.add_trace(go.Scatter(x=tt, y=arr, mode="lines", line=dict(color=line, width=1.8), name=name,
-                                     legendgroup=key, showlegend=not done[key],
-                                     hovertemplate=name + " window<br>%{x|%m-%d %H:%M}<br>%{y:.4g}<extra></extra>"), row=ci + 1, col=1)
-            done[key] = True
-    fig.update_layout(shapes=shapes)
+            bx, by = [], []
+            for j in js:
+                t0, t1 = tts[j][0], tts[j][-1]
+                bx += [t0, t1, t1, t0, t0, None]
+                by += [lo, lo, hi, hi, lo, None]
+            _, fc, ec = WIN_STYLE[cat]
+            fig.add_trace(go.Scatter(x=bx, y=by, mode="lines", fill="toself", fillcolor=fc,
+                                     line=dict(color=ec, width=1.6), hoverinfo="skip",
+                                     legendgroup=cat, showlegend=False,
+                                     visible=True if cat == "both" else "legendonly"), row=ci + 1, col=1)
+        # 2) the series itself (blue)
+        win_idx = np.concatenate([np.full(a.size, jj, dtype=int) for jj, a in enumerate(rec[ch])])
+        fig.add_trace(go.Scatter(x=np.concatenate(tts), y=np.concatenate(rec[ch]), mode="lines",
+                                 line=dict(color=TH["normal"], width=0.9), customdata=win_idx,
+                                 hovertemplate="win %{customdata} · %{x|%m-%d %H:%M}<br>%{y:.4g}<extra></extra>",
+                                 showlegend=False), row=ci + 1, col=1)
+        # 3) the flagged windows' own line, coloured by kind (same legend group as its band)
+        for cat in ("kde", "kl", "both"):
+            js = [j for j, c in enumerate(cats) if c == cat and rec[ch][j].size]
+            if not js:
+                continue
+            lx, ly, ld = [], [], []
+            for j in js:
+                lx += list(tts[j]) + [None]
+                ly += list(rec[ch][j]) + [None]
+                ld += [j] * rec[ch][j].size + [None]
+            lc = WIN_STYLE[cat][0]
+            fig.add_trace(go.Scatter(x=lx, y=ly, mode="lines", line=dict(color=lc, width=2.2), customdata=ld,
+                                     name=WIN_NAME[cat], legendgroup=cat, showlegend=cat not in in_legend,
+                                     visible=True if cat == "both" else "legendonly",
+                                     hovertemplate=f"{WIN_NAME[cat]} · win %{{customdata}}<br>"
+                                                   f"%{{x|%m-%d %H:%M}}<br>%{{y:.4g}}<extra></extra>"),
+                          row=ci + 1, col=1)
+            in_legend.add(cat)
+        fig.update_yaxes(range=[lo, hi], row=ci + 1, col=1)
     fig.update_xaxes(showgrid=True, gridcolor=TH["grid"], linecolor=TH["grid"], tickfont=dict(size=8, color=TH["fg"]))
     fig.update_yaxes(showgrid=True, gridcolor=TH["grid"], linecolor=TH["grid"], tickfont=dict(size=8, color=TH["fg"]), zeroline=False)
     fig.update_annotations(font=dict(size=11, color=TH["fg"]))
     fig.update_layout(height=row_h * C + 110, width=col_w, margin=dict(l=55, r=15, t=96, b=30),
                       paper_bgcolor=TH["bg"], plot_bgcolor=TH["bg"], font=FONT, hovermode="x unified",
                       legend=dict(orientation="h", yanchor="bottom", y=1.015, x=0, xanchor="left",
-                                  font=dict(size=10), bgcolor="rgba(0,0,0,0)"),
-                      title=dict(text="Full-resolution series — coloured bands & bold segments mark anomalous "
-                                      "windows (zoom with the controls above)",
+                                  font=dict(size=11), bgcolor="rgba(0,0,0,0)", traceorder="normal",
+                                  groupclick="togglegroup"),
+                      title=dict(text="Full-resolution series — framed bands = flagged windows "
+                                      "(click KDE only / KL only in the legend to show them)",
                                  x=0, xanchor="left", xref="paper",
                                  y=1, yanchor="top", yref="container",
                                  font=dict(size=13, color=TH["fg"])),
@@ -584,26 +986,24 @@ def win_plot_window(rec, idx, ss, channels, ncols=3):
     srow = ss.set_index(ss["window_id"].astype(str)).loc[wid] if wid in sset else None
     step_s = rec.get("step_s") or 1.0
     t0 = pd.to_datetime(rec["start"][idx])
+    cat = win_cat(bool(srow.get("kde_anom", False)), bool(srow.get("kl_anom", False))) if srow is not None else ""
+    lc = WIN_STYLE[cat][0] if cat else TH["normal"]
     fig = make_subplots(rows=nrows, cols=ncols, subplot_titles=channels, vertical_spacing=0.14, horizontal_spacing=0.06)
     for ci, ch in enumerate(channels):
         r, c = ci // ncols + 1, ci % ncols + 1
         arr = rec[ch][idx] if ch in rec else np.zeros(1)
         tt = t0 + pd.to_timedelta(np.arange(arr.size) * step_s, unit="s")
-        fig.add_trace(go.Scatter(x=tt, y=arr, mode="lines+markers", line=dict(color=TH["normal"], width=1.4),
+        fig.add_trace(go.Scatter(x=tt, y=arr, mode="lines+markers", line=dict(color=lc, width=1.4),
                                  marker=dict(size=3), hovertemplate="%{x|%m-%d %H:%M}<br>%{y:.5g}<extra></extra>",
                                  showlegend=False), row=r, col=c)
     fig.update_xaxes(showgrid=True, gridcolor=TH["grid"], linecolor=TH["grid"], tickformat="%H:%M", nticks=5, tickfont=dict(size=8, color=TH["fg"]))
     fig.update_yaxes(showgrid=True, gridcolor=TH["grid"], linecolor=TH["grid"], tickfont=dict(size=8, color=TH["fg"]))
     fig.update_annotations(font=dict(color=TH["fg"]))
-    sub = ""
-    if srow is not None:
-        flags = [m for m, c in (("KDE", "kde_anom"), ("KL", "kl_anom")) if bool(srow.get(c, False))]
-        sub = (f" | kde={srow.get('kde_score', np.nan):.3f}  kl={srow.get('kl_D', np.nan):.3f}"
-               f"{'  [' + '+'.join(flags) + ']' if flags else ''}")
+    sub = f"  [{WIN_NAME[cat]}]" if cat else "  [not flagged]"
     fig.update_layout(height=240 * nrows + 70, margin=dict(l=45, r=20, t=55, b=30),
                       paper_bgcolor=TH["bg"], plot_bgcolor=TH["bg"], font=FONT, hovermode="x unified",
                       title=dict(text=f"window {idx}  |  {pd.Timestamp(t0)}{sub}", font=dict(size=13, color=TH["fg"])))
-    return fig
+    return sync_x(fig)          # zoom one channel -> every channel of this window follows
 
 
 # ============================================================================
@@ -618,8 +1018,10 @@ HELP = {
         "- **KL** — flags a window where the behaviour **shifted and stayed different** from the rest of the series "
         "(a sustained change).\n"
         "- **KDE ∩ KL** — windows both detectors agree on (strongest signal).\n\n"
-        "**How to read it.** Pick a series on the left; the plot shows its channels over time with the flagged "
-        "windows highlighted. The embedding map places windows that behave alike near each other — outliers sit apart."
+        "**How to read it.** Every method is included. On the full-resolution plot only **KDE ∩ KL** is switched "
+        "on by default; click **KDE only** / **KL only** in the plot legend to show them. The colour of a framed "
+        "band says who flagged it: **red = both**, **violet = KDE only**, **orange = KL only**. Pick a window in "
+        "*Inspect a window* to see it up close, and compare each method's score distribution at the bottom."
     ),
     "kl_flows": (
         "**What this page shows.** Whole **flows** whose overall behaviour differs most from the normal baseline, "
@@ -635,17 +1037,20 @@ HELP = {
         "**How to read it.** Pick a flagged flow (**red**) and compare it with its nearest normal flows (**blue**)."
     ),
     "kl_split": (
-        "**What this page shows.** The per-**OUI** KL view, computed on data **split** into groups (e.g. "
-        "known-manufacturer vs randomized-MAC). For a chosen OUI it shows the **flagged flows** on top and the "
-        "**most borderline normal flows** below (normals that came closest to being flagged); the dotted line marks "
-        "where the held-out window begins.\n\n"
-        "**How to read it.** Compare the red (flagged) rows against the blue (borderline-normal) rows — the flagged "
-        "ones should deviate most near the held-out region."
+        "**What this page shows.** The KL difference score `D_i`, computed **separately for each device maker "
+        "(OUI)** and data **split** — a flow is compared only with "
+        "flows of the same kind of device.\n\n"
+        "**How to read it.** Same layout as the other flow pages: pick a possible anomaly (**red**) and it is drawn "
+        "above the **normal flows of the same device maker and split** that came closest to the threshold "
+        "(**blue**). Below, the distribution of `D_i` shows how far above the threshold it is."
     ),
     "sliding": (
         "**What this page shows.** A **forecasting** detector: a time-series model predicts what each bin *should* be "
         "from its recent history, and a bin is flagged when the **actual** value is far from the **forecast** / "
         "outside its predicted range.\n\n"
+        "**Context and horizon.** The model is shown the **context** = the last *C* bins of the past (grey band), "
+        "and forecasts the **horizon** = the next *H* bins (amber band). Only horizon bins are compared with the "
+        "forecast, so an anomaly can only be flagged inside a horizon.\n\n"
         "**Representations (windowing)** — how each series is cut for the model:\n"
         "- **causal (sliding)** — a context window slides along; the model forecasts a short horizon just after it, "
         "again and again. Best coverage of the series.\n"
@@ -655,12 +1060,15 @@ HELP = {
         "only those last bins are forecast.\n\n"
         "Pick the data too: **flow 1-min / 5-min** (per connection) or **oui×router** (aggregated).\n\n"
         "**Methods (m0–m5)** — six ways of deciding “too far” from the forecast:\n"
-        "- **m0** outside the prediction band · **m2** normalized error too big · **m1** error unusually large vs its "
-        "history (z-score) · **m3** error ≫ the typical error (MAE) · **m4** same on percentage error (MAPE) · "
-        "**m5** = m0 **and** m2.\n"
-        "- **consensus** = a bin flagged only where **all** chosen methods agree (intersection).\n\n"
+        "- **m0** — the actual value is **outside the prediction band**.\n"
+        "- **m1** — the error is **unusually large vs its own history** (expanding z-score).\n"
+        "- **m2** — the **normalized error** (error ÷ the series' value range) is too big.\n"
+        "- **m3** — the error is **far above the typical error** so far (expanding MAE ratio).\n"
+        "- **m4** — same idea on **percentage** error (expanding MAPE, with a floor for near-zero values).\n"
+        "- **m5** — **m0 and m2** together (outside the band *and* a big normalized error).\n"
+        "- **consensus** — a bin flagged only where **all** chosen methods agree (intersection).\n\n"
         "**Views.** *Whole series* = the full timeline with anomalies marked. *Windows* = zoom into one window: "
-        "**blue** = actual (context + horizon), **orange** = forecast over the horizon, **red ○** = anomalies.\n\n"
+        "**blue** = actual over the **grey context** and the **amber horizon**, **red ○** = anomalies (horizon only).\n\n"
         "**Live thresholds.** Turn on *Live thresholds* to retune every method in the app and watch all counts update "
         "instantly — open *What do these thresholds mean?* for each knob."
     ),
@@ -674,12 +1082,41 @@ def page_help(key):
             st.markdown(md)
 
 
+def color_legend(kind="flows"):
+    """One shared colour legend, shown the same way on every page so the colours always mean the
+    same thing: red = possible anomaly, blue = normal / actual, orange = forecast."""
+    if kind == "forecast":
+        st.caption("🔵 **blue = actual (real series)**  ·  🔴 **red ○ = possible anomaly**")
+    elif kind == "windows":
+        st.caption("🟥 **red = KDE ∩ KL** (both detectors) · 🟪 **violet = KDE only** (atypical moment) · "
+                   "🟧 **orange = KL only** (sustained change) · 🔵 blue = the series. On the plot only KDE ∩ KL is "
+                   "on by default — click the others in the plot legend.")
+    else:   # flows
+        st.caption("🔴 **red = possible anomaly**  ·  🔵 **blue = normal flow** (reference for comparison)")
+
+
+def flow_features_help():
+    """Shared explainer for the per-flow channel plots (KL / KDE / split pages)."""
+    with st.expander("What am I looking at?  (the flow feature channels)", expanded=False):
+        st.markdown(
+            "Each small plot is **one connection (flow) over time**; each column is one **feature channel**:\n"
+            "- **packet_count** — packets per time bin (how busy the flow is).\n"
+            "- **mean_packet_size** — average packet size in the bin, in bytes (small+frequent vs large+rare).\n"
+            "- **mean_iat** — mean inter-arrival time between packets, in seconds (spacing / burstiness).\n"
+            "- **fwd_… / bwd_…** — the same split by direction (forward = client→server, backward = server→client).\n\n"
+            "Compare the **red** (possible-anomaly) flow against the **blue** normal flows next to it: a real "
+            "anomaly looks different in shape or level from the normal ones.")
+
+
 def page_oui_router():
-    st.title("OUI × Router — Window Anomaly")
-    st.caption("Per-series (router × OUI × direction) window anomalies from oui_router_anomaly.py. "
-               "KDE = isolated atypical windows; KL = sustained change vs the rest of the series.")
+    st.title("Device-maker traffic · windows (KDE · KL)")
+    st.caption("Per-series (router × OUI × direction) window anomalies from oui_router_anomaly.py. Two independent "
+               "detectors score every window: **KDE** (an isolated / atypical moment) and **KL** (a sustained "
+               "change). All methods are included; on the plot only **KDE ∩ KL** is switched on by default — click "
+               "**KDE only** / **KL only** in the plot legend to show them too.")
     page_help("oui_router")
-    st.sidebar.header("Data sources")
+    color_legend("windows")
+    st.sidebar.header("Data")
     runs_dir = st.sidebar.text_input("Runs dir (results/oui_router)", DEF_OUI_RUNS)
     data_dir = st.sidebar.text_input("Data folder", DATA_DIR)
     windows_path = pick_parquet("Windows parquet", data_dir, DEF_WINDOWS_PARQUET, patterns=["oui_*.parquet"])
@@ -696,58 +1133,61 @@ def page_oui_router():
     if not os.path.exists(windows_path):
         st.warning(f"Windows parquet not found: `{windows_path}` — scores load, signal can't be drawn.")
 
-    n_both = int((scores.get("kde_anom", False) & scores.get("kl_anom", False)).sum()) \
-        if {"kde_anom", "kl_anom"} <= set(scores.columns) else 0
+    kde_all, kl_all = win_flags(scores)
     c = st.columns(5)
     c[0].metric("Series", f"{scores['series_id'].nunique():,}")
     c[1].metric("Windows", f"{len(scores):,}")
-    c[2].metric("KDE anomalies", f"{int(scores['kde_anom'].sum()) if 'kde_anom' in scores else 0:,}")
-    c[3].metric("KL anomalies", f"{int(scores['kl_anom'].sum()) if 'kl_anom' in scores else 0:,}")
-    c[4].metric("KDE ∩ KL", f"{n_both:,}")
+    c[2].metric("KDE anomalies", f"{int(kde_all.sum()):,}")
+    c[3].metric("KL anomalies", f"{int(kl_all.sum()):,}")
+    c[4].metric("KDE ∩ KL", f"{int((kde_all & kl_all).sum()):,}")
 
-    st.sidebar.header("Filters")
+    sel = {"both", "kde", "kl"}          # every method is included (the plot legend decides what is drawn)
+    sc2 = scores.assign(_shown=win_shown_mask(kde_all, kl_all, sel), _kde=kde_all, _kl=kl_all,
+                        _both=kde_all & kl_all)
+    per = sc2.groupby("series_id").agg(n_kde_anom=("_kde", "sum"), n_kl_anom=("_kl", "sum"),
+                                       n_both_anom=("_both", "sum"), n_shown=("_shown", "sum"))
     base = summary.copy() if not summary.empty else (
         scores.groupby("series_id").agg(router=("router", "first"), oui=("oui", "first"),
-            direction=("direction", "first"), n_windows=("window_id", "size"),
-            n_kde_anom=("kde_anom", "sum"), n_kl_anom=("kl_anom", "sum")).reset_index())
-    if {"kde_anom", "kl_anom"} <= set(scores.columns):
-        nb = (scores.assign(_b=scores["kde_anom"] & scores["kl_anom"]).groupby("series_id")["_b"].sum().astype(int))
-        base["n_both_anom"] = base["series_id"].map(nb).fillna(0).astype(int)
-    else:
-        base["n_both_anom"] = 0
-    for col in ("n_kde_anom", "n_kl_anom", "n_windows", "n_both_anom"):
-        if col in base.columns:
-            base[col] = pd.to_numeric(base[col], errors="coerce").fillna(0).astype(int)
-    sel_router = st.sidebar.selectbox("Router", ["All"] + sorted(base["router"].dropna().astype(str).unique()))
-    sel_dir = st.sidebar.selectbox("Direction", ["All"] + sorted(base["direction"].dropna().astype(str).unique()))
-    only_anom = st.sidebar.checkbox("Only series with anomalies", value=True)
-    only_both = st.sidebar.checkbox("Only series with KDE ∩ KL", value=False)
+            direction=("direction", "first"), n_windows=("window_id", "size")).reset_index())
+    for col in ("n_kde_anom", "n_kl_anom", "n_both_anom", "n_shown"):     # always from window_scores
+        base[col] = base["series_id"].map(per[col]).fillna(0).astype(int)
+    if "n_windows" in base.columns:
+        base["n_windows"] = pd.to_numeric(base["n_windows"], errors="coerce").fillna(0).astype(int)
+
+    # ---- router + series selection ON THE MAIN PAGE (not the sidebar) ----
+    st.markdown("#### Select a series")
+    fcols = st.columns([1.1, 1.6, 0.8, 1.2])
+    base["_group"] = map_unique(base["oui"], oui_label)
+    sel_router = fcols[0].selectbox("Router", ["All"] + sorted(base["router"].dropna().astype(str).unique()))
+    sel_group = fcols[1].selectbox("Device maker (OUI · vendor)", ["All"] + sorted(base["_group"].dropna().unique()),
+                                   help="Device maker = the OUI (first 3 bytes of the MAC) with its vendor name.")
+    sel_dir = fcols[2].selectbox("Direction", ["All"] + sorted(base["direction"].dropna().astype(str).unique()))
+    only_shown = fcols[3].checkbox("Only series with anomalies", value=True,
+                                   help="Keep only series with at least one window flagged by KDE or KL.")
     fb = base.copy()
     if sel_router != "All":
         fb = fb[fb["router"].astype(str) == sel_router]
+    if sel_group != "All":
+        fb = fb[fb["_group"] == sel_group]
     if sel_dir != "All":
         fb = fb[fb["direction"].astype(str) == sel_dir]
-    if only_anom:
-        fb = fb[(fb["n_kde_anom"] + fb["n_kl_anom"]) > 0]
-    if only_both:
-        fb = fb[fb["n_both_anom"] > 0]
-    fb = fb.assign(_tot=fb["n_kde_anom"] + fb["n_kl_anom"]).sort_values(["_tot", "n_windows"], ascending=[False, False])
+    if only_shown and sel:
+        fb = fb[fb["n_shown"] > 0]
+    fb = fb.sort_values(["n_both_anom", "n_shown", "n_windows"], ascending=[False, False, False])
     if fb.empty:
-        st.sidebar.write("No series match."); return
-    st.sidebar.header("Series")
+        st.info("No series match these filters."); return
     labels = [win_series_label(r) for _, r in fb.iterrows()]
     sids = fb["series_id"].tolist()
-    sel_sid = sids[labels.index(st.sidebar.selectbox("Select series", labels))]  # selectbox: fast with many series
+    sel_sid = sids[labels.index(st.selectbox("Series", labels))]   # a series shows by default (first)
 
     st.sidebar.header("Display")
     show_channels = st.sidebar.multiselect("Channels", channels, default=channels)
     show_fullres = st.sidebar.checkbox("Full-resolution reconstruction", value=True)
-    show_profile = st.sidebar.checkbox("Per-window profile", value=True)
     if not show_channels:
         st.warning("Select at least one channel."); return
 
     srow = fb[fb["series_id"] == sel_sid].iloc[0]
-    st.subheader(f"{srow['oui']}  ·  {srow['router']}  ·  {srow['direction']}")
+    st.subheader(f"{oui_label(srow['oui'])}  ·  {srow['router']}  ·  {srow['direction']}")
     m = st.columns(4)
     m[0].metric("Windows", int(srow.get("n_windows", 0)))
     m[1].metric("KDE anomalies", int(srow.get("n_kde_anom", 0)))
@@ -755,62 +1195,87 @@ def page_oui_router():
     m[3].metric("KDE ∩ KL", int(srow.get("n_both_anom", 0)))
 
     ss = scores[scores["series_id"] == sel_sid].sort_values("start").reset_index(drop=True)
-    both_w = ss[(ss.get("kde_anom", False)) & (ss.get("kl_anom", False))] \
-        if {"kde_anom", "kl_anom"} <= set(ss.columns) else ss.iloc[0:0]
-    st.caption(("◆ **KDE ∩ KL** (magenta) at: " + ", ".join(pd.to_datetime(both_w["start"]).dt.strftime("%m-%d %H:%M")))
-               if len(both_w) else "No window flagged by both KDE and KL in this series.")
 
     frames = win_load_frames(windows_path, run, show_channels) if os.path.exists(windows_path) else {}
     rec = frames.get(sel_sid)
     if rec is None:
-        st.info("No window signal for this series — scores table only.")
-        st.dataframe(ss, use_container_width=True, height=360); return
+        st.info("No window signal for this series in the parquet, so there's nothing to plot. "
+                "Pick another series, or check the Windows parquet in the sidebar.")
+        return
 
     if show_fullres:
         st.markdown("#### Full-resolution reconstruction")
-        st.caption("Every window end to end at bin resolution. Anomalous windows highlighted "
-                   "(band + bold segment): red = KDE, orange = KL, magenta = both.")
-        show_scroll(win_plot_fullres(rec, ss, show_channels))
-    if show_profile:
-        st.markdown("#### Per-window profile")
-        st.caption("One point per window (window-mean). ○ red = KDE, ✕ orange = KL, ◆ magenta = both.")
-        show_scroll(win_plot_profile(rec, ss, show_channels))
+        st.caption("Every window end to end at bin resolution. **Framed bands = flagged windows**: red = KDE ∩ KL "
+                   "(on by default), violet = KDE only, orange = KL only — click an entry in the plot legend to "
+                   "show / hide it. Use the zoom bar above the plot to zoom into a time range.")
+        ff = win_plot_fullres(rec, ss, show_channels)
+        show_scroll(ff, prenorm=True)   # same zoom-bar slider as every other chart
 
     st.divider(); st.markdown("### 🔍 Inspect a window")
     sidx = ss.set_index(ss["window_id"].astype(str))
+    rank = {"both": 0, "kde": 1, "kl": 2, "": 3}
     opts = []
     for i in range(len(rec["window_id"])):
         wid = rec["window_id"][i]
-        tags, extra = [], ""
+        k_, l_ = False, False
         if wid in sidx.index:
             rr = sidx.loc[wid]
-            if bool(rr.get("kde_anom", False)):
-                tags.append("KDE")
-            if bool(rr.get("kl_anom", False)):
-                tags.append("KL")
-            extra = f" | kde={rr.get('kde_score', np.nan):.2f} kl={rr.get('kl_D', np.nan):.2f}"
-        tag = ("  [" + "+".join(tags) + "]") if tags else ""
-        opts.append((f"win {i}  {pd.Timestamp(rec['start'][i])}{extra}{tag}", i, bool(tags)))
-    opts.sort(key=lambda o: (not o[2], o[1]))
-    choice = st.selectbox("Choose a window (anomalous first)", [o[0] for o in opts], index=0 if opts else None, placeholder="Select…")
-    if choice is not None:
-        idx = dict((o[0], o[1]) for o in opts)[choice]
+            k_, l_ = bool(rr.get("kde_anom", False)), bool(rr.get("kl_anom", False))
+        cat = win_cat(k_, l_)
+        is_shown = bool(win_shown_mask([k_], [l_], sel)[0])
+        tag = f"  [{WIN_NAME[cat]}]" if cat else ""
+        opts.append((f"win {i}  {pd.Timestamp(rec['start'][i])}{tag}", i, (not is_shown, rank[cat], i)))
+    opts.sort(key=lambda o: o[2])      # shown kinds first (both, KDE only, KL only), then the rest
+    labels = [o[0] for o in opts]
+    idx_of_label = {o[0]: o[1] for o in opts}
+
+    if st.session_state.get("oui_win_sel") not in labels:
+        st.session_state["oui_win_sel"] = labels[0] if labels else None
+    if labels:
+        sel_label = st.selectbox("Choose a window (flagged windows first: KDE ∩ KL, KDE only, KL only)", labels,
+                                 key="oui_win_sel")
+        idx = idx_of_label[sel_label]
+        st.caption("All channels share one time axis — zoom any of them and the others follow.")
         show(win_plot_window(rec, idx, ss, show_channels))
-    with st.expander("Window scores table (this series)"):
-        cols = [c for c in ["window_id", "start", "kde_score", "kde_rank_in_series", "kde_anom",
-                            "kl_D", "kl_survivor", "kl_sig_anom", "kl_rank_in_series", "kl_anom"] if c in ss.columns]
-        st.dataframe(ss[cols], use_container_width=True, height=360)
+    else:
+        idx = None
+
+    # ---- score distributions: one per detector, each coloured by ITS OWN flags ----
+    st.divider(); st.markdown("### 📊 Score distribution of each method")
+    scope = st.radio("Distribution over", ["this series", "all series in this run"], horizontal=True,
+                     key="oui_dist_scope")
+    pool = ss if scope == "this series" else scores
+    p_kde, p_kl = win_flags(pool)
+    sel_row = None
+    if idx is not None:
+        _wid = str(rec["window_id"][idx])
+        _m = ss["window_id"].astype(str) == _wid
+        sel_row = ss[_m].iloc[0] if _m.any() else None
+    st.caption("Each method is shown with **its own** flags (independently of the other). Dashed line = the lowest "
+               "score that method flagged; solid line = the window you are inspecting.")
+    for col, lab, flg, cat, meth in (("kde_score", "KDE score (higher = more atypical moment)", p_kde, "kde", "KDE"),
+                                     ("kl_D", "KL D (higher = bigger sustained change)", p_kl, "kl", "KL")):
+        if col not in pool.columns or pool[col].notna().sum() == 0:
+            continue
+        vals = pd.to_numeric(pool[col], errors="coerce")
+        thr = float(vals[flg].min()) if flg.any() and vals[flg].notna().any() else None
+        sv = float(sel_row[col]) if sel_row is not None and pd.notna(sel_row.get(col)) else None
+        render_score_distribution(vals, flg, lab, thr=thr, thr_label=f"lowest {meth}-flagged",
+                                  sel=sv, sel_label=f"window {idx}" if idx is not None else "selected",
+                                  title=f"{meth} — distribution of {col} ({scope})",
+                                  flag_color=WIN_STYLE[cat][0], flag_name=f"{meth}-flagged")
 
 
 # ============================================================================
 # PAGE 2 & 3 — flow experiments (anomaly_kl / kde), shared renderer
 # ============================================================================
-@st.cache_data(show_spinner=False)
+@st.cache_resource(show_spinner=False)
 def flow_load_scores(run_folder):
+    # shared read-only frame: scores.csv can be large/wide, so no per-rerun copy (cache_data would copy)
     f = os.path.join(run_folder, "scores.csv")
     if not os.path.exists(f):
         return pd.DataFrame()
-    df = pd.read_csv(f)
+    df = fast_read_csv(f)
     for c in ("D_i", "neg_log_density", "gpd_pvalue", "region_id", "pc1", "pc2", "chronos_anom_score"):
         if c in df.columns:
             df[c] = pd.to_numeric(df[c], errors="coerce")
@@ -819,28 +1284,26 @@ def flow_load_scores(run_folder):
     return df
 
 
-@st.cache_data(show_spinner=False)
+@st.cache_resource(show_spinner=False)
 def load_nearest_kde(run_folder):
     """KDE: anomaly cid -> ordered list of nearest NORMAL cids (from nearest_normal.csv)."""
     f = os.path.join(run_folder, "nearest_normal.csv")
     if not os.path.exists(f):
         return {}
-    df = pd.read_csv(f)
-    out = {}
-    for _, r in df.iterrows():
-        cids = [c.strip() for c in str(r.get("nearest_normal_cids", "")).split(";") if c.strip()]
-        out[str(r["anomaly_cid"])] = cids
-    return out
+    df = fast_read_csv(f)
+    lists = df.get("nearest_normal_cids", pd.Series("", index=df.index)).fillna("").astype(str)
+    return {str(a): [c.strip() for c in v.split(";") if c.strip()]
+            for a, v in zip(df["anomaly_cid"].astype(str), lists)}
 
 
-@st.cache_data(show_spinner=False)
+@st.cache_resource(show_spinner=False)
 def load_nearest_kl(run_folder):
     """anomaly_kl: region_id -> ordered list of nearest reference (NORMAL) cids
     (from nearest_reference.csv)."""
     f = os.path.join(run_folder, "nearest_reference.csv")
     if not os.path.exists(f):
         return {}
-    df = pd.read_csv(f)
+    df = fast_read_csv(f)
     if "k" in df.columns:
         df = df.sort_values("k")
     out = {}
@@ -849,12 +1312,14 @@ def load_nearest_kl(run_folder):
     return out
 
 
-def nearest_normal_cids(kind, run, row, id_col, k):
+def nearest_normal_cids(kind, run, row, id_col, k=None):
+    """Ordered nearest-normal conn_ids saved by the run for this anomaly; k=None -> ALL of them."""
     cid = str(row[id_col])
     if kind == "kde":
         return load_nearest_kde(run).get(cid, [])[:k]
     refs = load_nearest_kl(run)
-    reg = int(row["region_id"]) if row.get("region_id", -1) >= 0 else -1
+    rid = pd.to_numeric(row.get("region_id", -1), errors="coerce")
+    reg = int(rid) if pd.notna(rid) and rid >= 0 else -1
     lst = refs.get(reg, [])[:k]
     if not lst:
         nc = row.get("nearest_normal_cid")
@@ -863,43 +1328,334 @@ def nearest_normal_cids(kind, run, row, id_col, k):
     return lst
 
 
-def plot_flows_grid(targets, flows, channels, row_h=95, col_w=240):
-    """Small multiples: one row per flow (flagged flow first, in red; normal flows below, in blue),
-    one column per channel. Modelled on dashboard.py so it reads the same way."""
+def _flow_axes(targets, flows, C, x_real, y_real):
+    """Shared axis logic for the flow-comparison plots.
+    X: unnormalized (x_real) = elapsed MINUTES from each flow's start, on ONE shared range [0, longest]
+       so flows compare by LENGTH; normalized = index 0–1 (each flow stretched to the same width).
+    Y: unnormalized (y_real) = real values on ONE shared range per channel so flows compare by MAGNITUDE;
+       normalized = each flow rescaled 0–1 (shape only).
+    Returns (xvals, yvals, xr, yr, xunit, xhover)."""
+    def xvals(f):
+        n = len(f["index"])
+        if x_real:
+            return (f["index"] - f["index"][0]).total_seconds().to_numpy() / 60.0   # minutes from start
+        return np.linspace(0.0, 1.0, n) if n > 1 else np.zeros(n)
+
+    def yvals(f, ci):
+        y = f["frame"][:, ci].astype(float)
+        if y_real:
+            return y
+        lo, hi = float(np.nanmin(y)), float(np.nanmax(y))
+        return (y - lo) / (hi - lo) if hi > lo else np.zeros_like(y)
+
+    if x_real:
+        mx = max((float(xvals(flows[t["cid"]])[-1]) if len(flows[t["cid"]]["index"]) else 0.0) for t in targets)
+        xr = [0.0, mx * 1.02] if mx > 0 else None
+    else:
+        xr = [0.0, 1.0]
+    yr = {}
+    if y_real:
+        for ci in range(C):
+            vals = np.concatenate([yvals(flows[t["cid"]], ci) for t in targets])
+            vals = vals[np.isfinite(vals)]
+            if vals.size:
+                lo, hi = float(vals.min()), float(vals.max())
+                pad = (hi - lo) * 0.05 or (abs(hi) * 0.05 or 1.0)
+                yr[ci] = [lo - pad, hi + pad]
+    xunit = "min from start" if x_real else "pos 0–1"
+    xhover = "%{x:.1f} min" if x_real else "pos %{x:.2f}"
+    return xvals, yvals, xr, yr, xunit, xhover
+
+
+def plot_flows_grid(targets, flows, channels, row_h=95, col_w=240, overlay=False, x_real=True, y_real=True):
+    """Compare a possible anomaly (red) with its normal flows (blue).
+    Grid (default): one row per flow, one column per channel.
+    overlay=True: one plot per CHANNEL with every flow overlaid (red anomaly over blue normals) ALIGNED
+    AT THEIR START, with a legend. Axes follow the global Normalize toggles (see _flow_axes)."""
     targets = [t for t in targets if t["cid"] in flows]
     if not targets:
         return None
-    R, C = len(targets), len(channels)
+    C = len(channels)
+    xvals, yvals, xr, yr, xunit, xhover = _flow_axes(targets, flows, C, x_real, y_real)
+
+    if overlay:
+        def _legname(t):
+            return re.sub("<[^>]+>", " ", t["label"]).replace("  ", " ").strip()
+        fig = make_subplots(rows=C, cols=1, subplot_titles=[pretty(c) for c in channels],
+                            shared_xaxes=True, vertical_spacing=min(0.08, 0.5 / max(1, C)))
+        for t in targets:
+            f = flows[t["cid"]]; name = _legname(t); xf = xvals(f)
+            for ci in range(C):
+                fig.add_trace(go.Scatter(x=xf, y=yvals(f, ci), mode="lines",
+                                         line=dict(color=t["color"], width=1.3), name=name, legendgroup=name,
+                                         showlegend=(ci == 0),
+                                         hovertemplate=f"{name}<br>{xhover}<br>%{{y:.4g}}<extra></extra>"),
+                              row=ci + 1, col=1)
+        for ci in range(C):
+            if ci in yr:
+                fig.update_yaxes(range=yr[ci], row=ci + 1, col=1)
+            if xr is not None:
+                fig.update_xaxes(range=xr, row=ci + 1, col=1)
+        fig.update_xaxes(showgrid=True, gridcolor=TH["grid"], linecolor=TH["grid"], tickfont=dict(size=8, color=TH["fg"]))
+        fig.update_xaxes(title_text=xunit, title_font=dict(size=9, color=TH["fg"]), row=C)
+        fig.update_yaxes(showgrid=True, gridcolor=TH["grid"], linecolor=TH["grid"],
+                         tickfont=dict(size=8, color=TH["fg"]), zeroline=False)
+        fig.update_annotations(font=dict(size=11, color=TH["fg"]))
+        fig.update_layout(height=230 * C + 90, width=max(900, col_w * 3 + 150), margin=dict(l=55, r=15, t=70, b=40),
+                          paper_bgcolor=TH["bg"], plot_bgcolor=TH["bg"], font=FONT, hovermode="x unified",
+                          legend=dict(orientation="h", yanchor="bottom", y=1.015, x=0, font=dict(size=9)))
+        return fig
+
+    R = len(targets)
     height = row_h * R + 75
     left, right = 150, 10
     width = left + right + col_w * C
     fig = make_subplots(rows=R, cols=C, column_titles=[pretty(c) for c in channels],
                         vertical_spacing=min(0.5 / R, 26 / height), horizontal_spacing=0.03)
+    # batch build (fast): traces carry their own axis refs and all per-cell axis settings go in ONE layout
+    # update — per-cell add_trace(row, col) / update_xaxes(row, col) re-scan every axis each call (O(cells²)).
+    traces, lay = [], {}
     for ri, t in enumerate(targets):
-        f = flows[t["cid"]]
-        x = f["index"]
+        f = flows[t["cid"]]; x = xvals(f)
         for ci in range(C):
-            fig.add_trace(go.Scatter(x=x, y=f["frame"][:, ci], mode="lines",
-                                     line=dict(color=t["color"], width=1.2),
-                                     hovertemplate="%{x|%m-%d %H:%M}<br>%{y:.4g}<extra></extra>",
-                                     showlegend=False), row=ri + 1, col=ci + 1)
-        fig.update_yaxes(title_text=t["label"], title_font=dict(size=9, color=t["color"]),
-                         title_standoff=2, row=ri + 1, col=1)
+            k = ri * C + ci + 1                    # make_subplots numbers cells row-major from 1
+            sfx = "" if k == 1 else str(k)
+            traces.append(go.Scatter(x=x, y=yvals(f, ci), mode="lines", line=dict(color=t["color"], width=1.2),
+                                     hovertemplate=f"{xhover}<br>%{{y:.4g}}<extra></extra>",
+                                     showlegend=False, xaxis="x" + sfx, yaxis="y" + sfx))
+            ya = {}
+            if ci in yr:
+                ya["range"] = yr[ci]
+            if ci == 0:
+                ya["title"] = dict(text=t["label"], font=dict(size=9, color=t["color"]), standoff=2)
+            if ya:
+                lay["yaxis" + sfx] = ya
+            if xr is not None:
+                lay["xaxis" + sfx] = dict(range=xr)
+    fig.add_traces(traces)
+    fig.update_layout(lay)
     fig.update_xaxes(showticklabels=False, showgrid=True, gridcolor=TH["grid"], linecolor=TH["grid"])
-    fig.update_xaxes(showticklabels=True, tickformat="%m-%d %H:%M", nticks=3, tickangle=0,
-                     tickfont=dict(size=8, color=TH["fg"]), row=R)
+    fig.update_xaxes(showticklabels=True, title_text=xunit, title_font=dict(size=8, color=TH["fg"]),
+                     nticks=4, tickangle=0, tickfont=dict(size=8, color=TH["fg"]), row=R)
     fig.update_yaxes(showgrid=True, gridcolor=TH["grid"], linecolor=TH["grid"], nticks=3,
                      tickfont=dict(size=8, color=TH["fg"]), zeroline=False)
     fig.update_annotations(font=dict(size=10, color=TH["fg"]))
-    fig.update_layout(height=height, width=width, margin=dict(l=left, r=right, t=30, b=34),
+    fig.update_layout(height=height, width=width, margin=dict(l=left, r=right, t=30, b=40),
                       paper_bgcolor=TH["bg"], plot_bgcolor=TH["bg"], font=FONT, hovermode="closest")
-    return fig
+    return sync_x(fig)          # all cells share one time axis -> zoom any feature, every flow/feature follows
+
+
+FLOW_TABLE_COLS = ["region_id", "router", "oui", "vendor", "split", "service", "protocol", "src_port", "dst_port",
+                   "conn_direction", "is_iot"]
+
+
+def prep_flow_df(df, parquet=None):
+    """Normalise a flow table for the shared flow pages: a string `conn_id` (from conn_id or cid), a
+    `router` (column, else the conn_id prefix) and protocol/ports looked up in the flow parquet when the
+    results file doesn't carry them. Returns None if there is no id column."""
+    if df is None or df.empty:
+        return df
+    d = df.copy()
+    idc = next((c for c in ("conn_id", "cid") if c in d.columns), None)
+    if idc is None:
+        return None
+    d["conn_id"] = d[idc].astype(str)
+    if "router" not in d.columns:
+        d["router"] = d["conn_id"].str.split("_", n=1).str[0]
+    d["router"] = d["router"].astype(str)
+    need = [c for c in ("protocol", "src_port", "dst_port") if c not in d.columns]
+    if need and parquet and os.path.exists(parquet):
+        mm = flow_meta_map(parquet)
+        have = [c for c in need if c in getattr(mm, "columns", [])]
+        if have:
+            d = d.merge(mm[have], left_on="conn_id", right_index=True, how="left")
+    return d
+
+
+def flow_pick_labels(a, score_col, score_label):
+    """Labels for 'Pick a possible anomaly' (computed once per run, inside the cached page data)."""
+    sv = pd.to_numeric(a[score_col], errors="coerce") if score_col in a.columns else pd.Series(np.nan, index=a.index)
+    vend = (map_unique(a["oui"], oui_vendor).where(lambda x: x.astype(bool), a["oui"].astype(str))
+            if "oui" in a.columns else pd.Series("", index=a.index))
+    def col(c):
+        return a[c].astype(str).where(a[c].notna(), "") if c in a.columns else pd.Series("", index=a.index)
+    out = (a["conn_id"].str[:28] + " | " + score_label + "=" + sv.map(lambda v: f"{v:.3g}") + " | " + vend.astype(str)
+           + " | " + col("protocol") + " " + col("src_port") + "→" + col("dst_port") + " " + col("service"))
+    return out.str.rstrip()
+
+
+def flow_page_metrics(all_df, adf):
+    """The same four headline numbers on every flow page."""
+    c = st.columns(4)
+    c[0].metric("Flows analysed", f"{len(all_df):,}")
+    c[1].metric("Possible anomalies", f"{len(adf):,}")
+    n_reg = int(adf.loc[pd.to_numeric(adf.get("region_id", pd.Series(-1, index=adf.index)),
+                                      errors="coerce").fillna(-1) >= 0, "region_id"].nunique()) \
+        if "region_id" in adf.columns else 0
+    c[2].metric("Groups of similar flows", f"{n_reg:,}")
+    c[3].metric("Device makers flagged", f"{adf['oui'].nunique():,}" if "oui" in adf.columns else "—")
+
+
+def flow_anomaly_table(adf):
+    """The same '🔴 Possible anomalies' table on every flow page (flow columns only, no method scores)."""
+    st.markdown("#### 🔴 Possible anomalies")
+    st.caption("Each row is a flow flagged as a possible anomaly (all of them — scroll the table). Pick one "
+               "below to see it next to its closest **normal** flows and judge what stands out.")
+    t = add_vendor_col(adf)
+    cols = ["conn_id"] + [c for c in FLOW_TABLE_COLS if c in t.columns]
+    st.dataframe(t[cols], use_container_width=True, height=300, hide_index=True)
+
+
+def flow_compare_section(*, adf, all_df, score_col, score_label, group_label, normals_fn, normals_note,
+                         dist_scopes, flow_parquet, bin_freq, all_ch, key, dist_help=None, default_id=None):
+    """Shared 'compare a possible anomaly with its closest normal flows' block — identical on the KL, KDE
+    and KL-OUI pages. adf/all_df come from prep_flow_df (+ a `_group` column = device maker [· split]).
+    normals_fn(row) -> ordered list of ALL available normal conn_ids for that anomaly.
+    dist_scopes = {label: fn(row) -> (values, flagged_bool)} for the score distribution."""
+    st.divider()
+    st.markdown("### Compare a possible anomaly with its closest normal flows")
+    flow_features_help()
+    if not os.path.exists(flow_parquet):
+        st.info(f"Set **Flow data parquet** in the sidebar to the file this run used "
+                f"(`{flow_parquet}` not found) to draw the comparison.")
+        return
+
+    @fragment      # pickers re-render only THIS block, not the whole page
+    def _block():
+        channels = st.multiselect("Channels to show", all_ch, default=all_ch, key=key + "ch")
+        if not channels:
+            st.warning("Select at least one channel."); return
+        a = adf.sort_values(score_col, ascending=False) if score_col in adf.columns else adf
+        c1, c2 = st.columns([1, 2])
+        sel_router = c1.selectbox("Router", ["All"] + sorted(a["router"].dropna().unique()), key=key + "router",
+                                  help="Show only flows from one router (conn_id prefix).")
+        if sel_router != "All":
+            a = a[a["router"] == sel_router]
+        sel_group = c2.selectbox(group_label, ["All"] + sorted(a["_group"].dropna().unique()), key=key + "group",
+                                 help="Device maker = the OUI (first 3 bytes of the MAC) with its vendor name.")
+        if sel_group != "All":
+            a = a[a["_group"] == sel_group]
+        if a.empty:
+            st.info("No possible anomalies for this router / device maker."); return
+        labs = (a["_label"] if "_label" in a.columns else flow_pick_labels(a, score_col, score_label)).tolist()
+        # open on the configured default flow (DEFAULT_PICK) when it is in the list, else the top one
+        d_idx = 0
+        if default_id:
+            hit = np.flatnonzero(a["conn_id"].str.startswith(default_id).to_numpy())
+            d_idx = int(hit[0]) if len(hit) else 0
+        sel = st.selectbox("Pick a possible anomaly to investigate", labs, index=d_idx, key=key + "pick")
+        st.caption(f"{len(labs):,} possible anomalies match the filters (type in the box to search by id, "
+                   f"vendor, protocol or port).")
+        row = a.iloc[labs.index(sel)]
+        a_cid = str(row["conn_id"])
+        sval = float(pd.to_numeric(row.get(score_col, np.nan), errors="coerce"))
+
+        avail = [c for c in dict.fromkeys(str(x) for x in normals_fn(row)) if c != a_cid]
+        n_av = len(avail)
+        if n_av > 1:
+            kk = key + "k"
+            if kk not in st.session_state:
+                st.session_state[kk] = min(DEFAULT_N_NORMALS, n_av)
+            elif st.session_state[kk] > n_av:          # the new flow has fewer normals than the last one
+                st.session_state[kk] = n_av
+            k = st.slider("How many normal flows to compare against", 1, n_av, key=kk,
+                          help=f"{n_av} normal flows are available for this flow ({normals_note}). No other cap.")
+        else:
+            k = n_av
+        normals = avail[:k]
+        frames = get_flow_frames(flow_parquet, [a_cid] + normals, channels, bin_freq=bin_freq)
+        if a_cid not in frames:
+            st.warning(f"The flow `{a_cid}` is not in the flow data parquet — can't draw it. "
+                       f"Check that the parquet is the one this run used."); return
+        dur_a = _fmt_dur(frames[a_cid]["index"][-1] - frames[a_cid]["index"][0])
+        vend_a = oui_vendor(row.get("oui", ""))
+        targets = [{"cid": a_cid, "color": TH["kde"],
+                    "label": f"<b>🔴 POSSIBLE ANOMALY</b><br>{frames[a_cid]['protocol']} "
+                             f"{frames[a_cid]['src_port']}→{frames[a_cid]['dst_port']}"
+                             f"{'<br>' + vend_a if vend_a else ''}<br>⏱ {dur_a} · {score_label}={sval:.3g}"}]
+        for i, nc in enumerate(normals):
+            if nc in frames:
+                fdn = frames[nc]
+                targets.append({"cid": nc, "color": TH["normal"],
+                                "label": f"🔵 normal #{i+1}<br>{fdn['protocol']} {fdn['src_port']}→{fdn['dst_port']}"})
+        overlay = bool(st.session_state.get("_overlay", False))
+        gx = not bool(st.session_state.get("_normx", False))   # X/Y from the global Chart controls
+        gy = not bool(st.session_state.get("_normy", False))
+        st.markdown(f"#### 🔴 Possible anomaly  vs  🔵 {len(targets) - 1} normal flows (reference)")
+        st.caption(("**Red = the possible anomaly, blue = its normal flows**, overlaid and aligned at their "
+                    "start — compare the shapes directly." if overlay else
+                    "**Top row (red) = the possible anomaly.** The blue rows below are its closest normal "
+                    "flows. X = minutes from each flow's start; all cells share one zoom — zoom any feature "
+                    "and every flow/feature follows. Normalization/overlay are in Chart controls."))
+        fig = plot_flows_grid(targets, frames, channels, overlay=overlay, x_real=gx, y_real=gy)
+        if fig is not None:
+            show_scroll(fig, fit=overlay, prenorm=True)   # grid already applied X/Y normalization
+        if not avail:
+            st.info("No normal reference flows are available for this flow in this run.")
+        else:
+            missing = sum(1 for nc in normals if nc not in frames)
+            if missing:
+                st.caption(f"({missing} of the {len(normals)} normal flows were not found in the parquet.)")
+
+        st.markdown("#### 📊 Where this flow sits in the score distribution")
+        names = list(dist_scopes)
+        scope = (st.radio("Distribution over", names, horizontal=True, key=key + "scope", help=dist_help)
+                 if len(names) > 1 else names[0])
+        vals, flg = dist_scopes[scope](row)
+        vals = pd.to_numeric(pd.Series(vals), errors="coerce").to_numpy(dtype=float)
+        flg = np.asarray(flg, dtype=bool)
+        thr = float(np.nanmin(vals[flg])) if flg.any() and np.isfinite(vals[flg]).any() else None
+        render_score_distribution(vals, flg, score_label, thr=thr, thr_label="lowest flagged",
+                                  sel=sval, sel_label="this flow",
+                                  title=f"Distribution of {score_label} — {scope}")
+
+        with st.expander("🔍 See the possible anomaly on its own (larger)"):
+            t = {"cid": a_cid, "d": sval, "tag": "🔴 POSSIBLE ANOMALY"}
+            show(plot_flow_detail(t, frames[a_cid], channels, TH["kde"], holdout=0))
+
+        if sel_router != "All":
+            rt = all_df[all_df["router"] == sel_router].copy()
+            rt.insert(1, "possible anomaly", rt["_flag"].map({True: "yes", False: ""}))
+            rt = add_vendor_col(rt.sort_values("_flag", ascending=False))
+            cols = ["conn_id", "possible anomaly"] + [c for c in FLOW_TABLE_COLS if c in rt.columns]
+            with st.expander(f"All flows on router `{sel_router}` ({len(rt):,}) — possible anomalies first"):
+                st.dataframe(rt[cols], use_container_width=True, height=280, hide_index=True)
+
+    _block()
+
+
+@st.cache_resource(show_spinner="Preparing this run…")
+def flow_page_data(run, flow_parquet, score_col, score_label):
+    """Everything the KL / KDE flow page derives from the run, computed ONCE per (run, parquet) and shared
+    read-only across reruns: (all flows, possible anomalies with group + picker labels)."""
+    sc = flow_load_scores(run)
+    all_df = prep_flow_df(sc, flow_parquet)
+    if all_df is None:
+        return None, None
+    all_df["_flag"] = flag_mask(sc).to_numpy()
+    anomdf = read_csv_cached(os.path.join(run, "anomalous_flows.csv"))
+    adf = prep_flow_df(anomdf, flow_parquet) if not anomdf.empty else None
+    if adf is None or adf.empty:
+        adf = all_df[all_df["_flag"]].copy()
+    # make sure the score + device maker are on the anomaly rows (anomalous_flows.csv may lack them)
+    for col in (score_col, "oui", "region_id"):
+        if col not in adf.columns and col in all_df.columns:
+            adf = adf.merge(all_df[["conn_id", col]].drop_duplicates("conn_id"), on="conn_id", how="left")
+    adf["_group"] = map_unique(adf["oui"], oui_label) if "oui" in adf.columns else "(device maker unknown)"
+    # "possible anomaly" everywhere on the page = exactly the rows of the table (anomalous_flows.csv)
+    all_df["_flag"] = all_df["conn_id"].isin(set(adf["conn_id"]))
+    if "oui" not in all_df.columns and "oui" in adf.columns:
+        all_df = all_df.merge(adf[["conn_id", "oui"]].drop_duplicates("conn_id"), on="conn_id", how="left")
+    adf = adf.sort_values(score_col, ascending=False).reset_index(drop=True) if score_col in adf.columns else adf
+    adf["_label"] = flow_pick_labels(adf, score_col, score_label)
+    return all_df, adf
 
 
 def page_flow_experiment(title, subtitle, default_runs, runs_label, score_col, score_label, nearest_kind):
     st.title(title)
     st.caption(subtitle)
     page_help("kl_flows" if nearest_kind == "kl" else "kde_flows")
+    color_legend("flows")
     st.sidebar.header("Data")
     runs_dir = st.sidebar.text_input(runs_label, default_runs)
     runs = list_runs(runs_dir)
@@ -912,12 +1668,8 @@ def page_flow_experiment(title, subtitle, default_runs, runs_label, score_col, s
         st.warning("No scores.csv in this run (it may be an incomplete run)."); return
     if score_col not in sc.columns:
         score_col = next((c for c in ("D_i", "neg_log_density") if c in sc.columns), score_col)
+    del sc
     cfg = read_config(run)
-    anomdf = read_csv_cached(os.path.join(run, "anomalous_flows.csv"))
-    flag = flag_mask(sc)
-    n_reg = int(sc.loc[sc.get("region_id", -1) >= 0, "region_id"].nunique())
-
-    # flow-data parquet: default to the file matching THIS run's data shape (bin)
     bin_freq = str(cfg.get("bin", "1min"))
     data_dir = st.sidebar.text_input("Data folder", DATA_DIR)
     flow_parquet = pick_parquet("Flow data parquet", data_dir, resolve_flow_parquet(cfg),
@@ -926,132 +1678,71 @@ def page_flow_experiment(title, subtitle, default_runs, runs_label, score_col, s
         else f"run_config.json (bin = {bin_freq})"
     st.sidebar.caption(f"Bin taken from {src}. The signal file must share that bin.")
 
-    c = st.columns(3)
-    c[0].metric("Flows analysed", f"{len(sc):,}")
-    c[1].metric("Flagged as suspicious", f"{int(flag.sum()):,}")
-    c[2].metric("Groups of similar flows", f"{n_reg:,}")
+    all_df, adf = flow_page_data(run, flow_parquet, score_col, score_label)
+    if all_df is None:
+        st.warning("scores.csv has no conn_id/cid column."); return
 
-    # ---- suspicious flows table ----
-    st.markdown("#### Suspicious flows")
-    st.caption("Each row is a flow the method flagged as unusual. Pick one below to see it next to the "
-               "most similar **normal** flows and judge what stands out.")
-    if anomdf.empty:
-        anomdf = sc[flag].copy()
-    # show ONLY flow-related columns (drop method/score columns such as D_i, neg_log_density, silhouette, scores)
-    id_cols = [c for c in ["conn_id", "cid"] if c in anomdf.columns]
-    flow_cols = ["region_id", "oui", "router", "service", "protocol", "src_port", "dst_port",
-                 "conn_direction", "is_iot"]
-    cols_show = id_cols + [c for c in flow_cols if c in anomdf.columns and c not in id_cols]
-    st.dataframe(anomdf[cols_show] if cols_show else anomdf, use_container_width=True, height=300)
-
+    flow_page_metrics(all_df, adf)
+    flow_anomaly_table(adf)
     rsum = read_csv_cached(os.path.join(run, "region_summary.csv"))
     if not rsum.empty:
         with st.expander("What the flagged groups have in common (services, destinations, verdict)"):
             st.dataframe(rsum, use_container_width=True, height=280)
 
-    # ---- the comparison: flagged flow vs its closest normal flows ----
-    st.divider()
-    st.markdown("### Compare a suspicious flow with its closest normal flows")
-    if not os.path.exists(flow_parquet):
-        st.info(f"Set **Flow data parquet** in the sidebar to the file this run used "
-                f"(`{flow_parquet}` not found) to draw the comparison."); return
-    id_col = "conn_id" if "conn_id" in anomdf.columns else ("cid" if "cid" in anomdf.columns else None)
-    if id_col is None:
-        st.info("No conn_id/cid column available to look up the flows."); return
+    def normals_fn(row):
+        return nearest_normal_cids(nearest_kind, run, row, "conn_id", None)
 
-    all_ch = config_channels(cfg, ("packet_count",))
+    def scope_all(row):
+        return all_df[score_col], all_df["_flag"]
 
-    @fragment      # channel / router / flow pickers re-render only THIS block, not the whole page
-    def _compare_flows():
-        channels = st.multiselect("Channels to show", all_ch, default=all_ch)
-        k = st.slider("How many normal flows to compare against", 1, 8, 5)
-        if not channels:
-            st.warning("Select at least one channel."); return
-        sc_col = score_col if score_col in anomdf.columns else ("D_i" if "D_i" in anomdf.columns else None)
-        adf = anomdf.copy()
-        if sc_col:
-            adf = adf.sort_values(sc_col, ascending=False)
-        # filter flagged flows by router (router = prefix of conn_id/cid, or the 'router' column if present)
-        adf["_router"] = (adf["router"].astype(str) if "router" in adf.columns
-                          else adf[id_col].astype(str).str.split("_", n=1).str[0])
-        routers = ["All"] + sorted(adf["_router"].dropna().unique())
-        sel_router = st.selectbox("Router", routers, help="show only flows from one router")
-        if sel_router != "All":
-            adf = adf[adf["_router"] == sel_router]
-        if adf.empty:
-            st.info("No flagged flows for this router."); return
-        labs = []
-        for _, r in adf.head(300).iterrows():
-            s = r.get(sc_col, np.nan) if sc_col else np.nan
-            labs.append(f"{str(r[id_col])[:24]} | {score_label}={s:.3g} | "
-                        f"{r.get('oui', '')} {r.get('protocol', '')} dst={r.get('dst_port', '')} "
-                        f"{r.get('service', '')}")
-        sel = st.selectbox("Pick a suspicious flow to investigate", labs, index=None, placeholder="Select a flow…")
-        if sel is None:
-            return
-        row = adf.head(300).iloc[labs.index(sel)]
-        a_cid = str(row[id_col])
-        normals = nearest_normal_cids(nearest_kind, run, row, id_col, k)
-        frames = get_flow_frames(flow_parquet, [a_cid] + normals, channels, bin_freq=bin_freq)
-        if a_cid not in frames:
-            st.warning(f"The flagged flow `{a_cid}` is not in the flow data parquet — can't draw it. "
-                       f"Check that the parquet is the one this run used."); return
-        targets = [{"cid": a_cid, "color": TH["kde"],
-                    "label": f"<b>⚠ FLAGGED</b><br>{frames[a_cid]['protocol']} "
-                             f"{frames[a_cid]['src_port']}→{frames[a_cid]['dst_port']}<br>"
-                             f"{score_label}={float(row.get(sc_col, np.nan)) if sc_col else float('nan'):.3g}"}]
-        for i, nc in enumerate(normals):
-            if nc in frames:
-                fdn = frames[nc]
-                targets.append({"cid": nc, "color": TH["normal"],
-                                "label": f"normal #{i+1}<br>{fdn['protocol']} {fdn['src_port']}→{fdn['dst_port']}"})
-        st.caption("**Top row (red) = the flagged flow.** The blue rows below are the most similar normal flows "
-                   "found by the method — compare the shapes to see what makes the flagged one stand out.")
-        fig = plot_flows_grid(targets, frames, channels)
-        if fig is not None:
-            show_scroll(fig)
+    def scope_oui(row):
+        if "oui" not in all_df.columns:
+            return scope_all(row)
+        m = all_df["oui"].astype(str) == str(row.get("oui"))
+        return all_df.loc[m, score_col], all_df.loc[m, "_flag"]
 
-        if not normals:
-            st.info("No pre-computed nearest-normal list for this flow in this run.")
-        else:
-            missing = sum(1 for nc in normals if nc not in frames)
-            if missing:
-                st.caption(f"({missing} of the {len(normals)} nearest normal flows were not found in the parquet.)")
-
-        with st.expander("See the flagged flow on its own (larger)"):
-            t = {"cid": a_cid, "d": float(row.get(sc_col, np.nan)) if sc_col else 0.0, "tag": "⚠ FLAGGED flow"}
-            show(plot_flow_detail(t, frames[a_cid], channels, TH["kde"], holdout=0))
-
-    _compare_flows()
+    scopes = {"all flows in this run": scope_all}
+    if "oui" in all_df.columns:
+        scopes["same device maker (OUI)"] = scope_oui
+    flow_compare_section(
+        adf=adf, all_df=all_df, score_col=score_col, score_label=score_label,
+        group_label="Device maker (OUI · vendor)", normals_fn=normals_fn,
+        normals_note=("nearest normal flows saved by the run" if nearest_kind == "kde"
+                      else "nearest reference flows of its region, saved by the run"),
+        dist_scopes=scopes, flow_parquet=flow_parquet, bin_freq=bin_freq,
+        all_ch=config_channels(cfg, ("packet_count",)), key=f"{nearest_kind}_",
+        default_id=DEFAULT_PICK.get(nearest_kind),
+        dist_help=("**all flows in this run** — every scored flow.  \n"
+                   "**same device maker (OUI)** — only flows of the same device maker as the selected flow."))
 
 
 def page_kl():
     page_flow_experiment(
-        "KL anomaly — flows",
-        "Flows whose behaviour differs most from the normal baseline (anomaly_kl.py). "
-        "Pick a flagged flow to compare it against its closest normal matches.",
-        DEF_KL_RUNS, "Runs dir (results/anomaly_kl)", "D_i", "difference score", nearest_kind="kl")
+        "Flows · KL — distribution distance",
+        "Whole connections whose behaviour differs most from the normal baseline (anomaly_kl.py). "
+        "Pick a possible anomaly to compare it against its closest normal flows.",
+        DEF_KL_RUNS, "Runs dir (results/anomaly_kl)", "D_i", "D_i", nearest_kind="kl")
 
 
 def page_kde():
     page_flow_experiment(
-        "KDE anomaly — flows",
-        "Flows that look unlike the bulk of normal traffic (kde_anomaly.py). "
-        "Pick a flagged flow to compare it against its closest normal matches.",
-        DEF_KDE_RUNS, "Runs dir (results/kde)", "neg_log_density", "unusualness score", nearest_kind="kde")
+        "Flows · KDE — density",
+        "Whole connections that sit far from the bulk of normal traffic (kde_anomaly.py). "
+        "Pick a possible anomaly to compare it against its closest normal flows.",
+        DEF_KDE_RUNS, "Runs dir (results/kde)", "neg_log_density", "−log density", nearest_kind="kde")
 
 
 # ============================================================================
 # PAGE — KL per-split flows   [results/anomaly_kl_oui/<run>/split*/scores_all.csv]
 # ============================================================================
-@st.cache_data(show_spinner=False)
+@st.cache_resource(show_spinner=False)
 def split_load_scores(run_folder):
     """Original anomaly_kl split layout: concat every split*/scores_all.csv with a 'split' column."""
     dfs = []
     for sf in sorted(glob.glob(os.path.join(run_folder, "split*"))):
         f = os.path.join(sf, "scores_all.csv")
         if os.path.exists(f):
-            d = pd.read_csv(f)
+            d = fast_read_csv(f)
             d["split"] = os.path.basename(sf)
             dfs.append(d)
     return pd.concat(dfs, ignore_index=True) if dfs else pd.DataFrame()
@@ -1076,151 +1767,93 @@ def split_read_summary(run_folder, split):
     return channels, holdout
 
 
-def plot_split_compact(targets, flows, channels, color, holdout, row_h=70, col_w=210):
-    """Small multiples (one row per flow, one column per channel) with a holdout vline —
-    the original dashboard.py view, drawn in our theme."""
-    targets = [t for t in targets if t["cid"] in flows]
-    if not targets:
-        return None
-    R, C = len(targets), len(channels)
-    height = row_h * R + 70
-    left, right = 120, 10
-    width = left + right + col_w * C
-    fig = make_subplots(rows=R, cols=C, column_titles=[pretty(c) for c in channels],
-                        vertical_spacing=min(0.5 / R, 25 / height), horizontal_spacing=0.025)
-    for ri, t in enumerate(targets):
-        f = flows[t["cid"]]
-        x = f["index"]
-        h = len(x) - holdout
-        for ci in range(C):
-            fig.add_trace(go.Scatter(x=x, y=f["frame"][:, ci], mode="lines",
-                                     line=dict(color=color, width=1),
-                                     hovertemplate="%{x|%m-%d %H:%M}<br>%{y:.4g}<extra></extra>",
-                                     showlegend=False), row=ri + 1, col=ci + 1)
-            if holdout and h > 0:
-                fig.add_vline(x=x[h], line_width=1, line_dash="dot", line_color=TH["vline"], row=ri + 1, col=ci + 1)
-        fig.update_yaxes(title_text=f"<b>{t['tag']}</b><br>D={t['d']:.1e}<br>"
-                                    f"{f['protocol']} {f['src_port']}→{f['dst_port']}",
-                         title_font=dict(size=9, color=TH["fg"]), title_standoff=2, row=ri + 1, col=1)
-    fig.update_xaxes(showticklabels=False, showgrid=True, gridcolor=TH["grid"], linecolor=TH["grid"])
-    fig.update_xaxes(showticklabels=True, tickformat="%H:%M", nticks=3, tickangle=0,
-                     tickfont=dict(size=8, color=TH["fg"]), row=R)
-    fig.update_yaxes(showgrid=True, gridcolor=TH["grid"], linecolor=TH["grid"], nticks=3,
-                     tickfont=dict(size=8, color=TH["fg"]), zeroline=False)
-    fig.update_annotations(font=dict(size=10, color=TH["fg"]))
-    fig.update_layout(height=height, width=width, margin=dict(l=left, r=right, t=30, b=30),
-                      paper_bgcolor=TH["bg"], plot_bgcolor=TH["bg"], font=FONT, hovermode="closest")
-    return fig
+@st.cache_resource(show_spinner="Preparing this run…")
+def kloui_page_data(run, flow_parquet):
+    """KL-OUI page data computed ONCE per (run, parquet), shared read-only: (all flows, possible anomalies)."""
+    all_df = prep_flow_df(split_load_scores(run), flow_parquet)
+    if all_df is None:
+        return None, None
+    all_df["_flag"] = map_unique(all_df["sig_anomaly"],
+                                 lambda v: str(v).strip().lower() in ("true", "1", "1.0")).astype(bool)
+    _ol = map_unique(all_df["oui"], oui_label) if "oui" in all_df.columns else pd.Series("", index=all_df.index)
+    all_df["_group"] = _ol + " (" + all_df["split"].astype(str) + ")"
+    adf = all_df[all_df["_flag"]].sort_values("D_i", ascending=False).reset_index(drop=True)
+    adf["_label"] = flow_pick_labels(adf, "D_i", "D_i")
+    return all_df, adf
 
 
 def page_kl_split():
-    st.title("KL OUI anomaly — flows")
-    st.caption("The original per-OUI KL view: flagged flows next to the most borderline normal flows, "
-               "with the dotted line marking where the held-out window begins "
-               "(reads results/anomaly_kl_oui/<run>/split*/scores_all.csv).")
+    """KL per device maker (OUI) — SAME layout as the KL / KDE flow pages (shared helpers), with the
+    device maker + data split as the grouping."""
+    st.title("Flows · KL per device maker (OUI)")
+    st.caption("KL difference score computed separately for each **device maker (OUI)** and data **split** "
+               "(anomaly_kl_oui). Pick a possible anomaly to compare it against the closest normal flows of the "
+               "same device maker.")
     page_help("kl_split")
+    color_legend("flows")
     st.sidebar.header("Data")
     runs_dir = st.sidebar.text_input("Runs dir (results/anomaly_kl_oui)", DEF_SPLIT_RUNS)
-    data_dir = st.sidebar.text_input("Data folder", DATA_DIR)
-    flow_parquet = pick_parquet("Flow data parquet", data_dir, DEF_FLOW_PARQUET,
-                                patterns=["new_data_aggregated_*.parquet"])
     runs = list_runs(runs_dir)
     if not runs:
         st.warning(f"No run folders under `{runs_dir}`."); return
     run = os.path.join(runs_dir, st.sidebar.selectbox("Select run", runs))
+    data_dir = st.sidebar.text_input("Data folder", DATA_DIR)
+    flow_parquet = pick_parquet("Flow data parquet", data_dir, DEF_FLOW_PARQUET,
+                                patterns=["new_data_aggregated_*.parquet"])
+    st.sidebar.caption("Bin: 1 min (the KL-OUI runs use the 60 s aggregated flow file).")
 
     scores = split_load_scores(run)
     if scores.empty:
         st.warning("No split*/scores_all.csv in this run."); return
     if "sig_anomaly" not in scores.columns:
         st.warning("scores_all.csv has no sig_anomaly column — unexpected format."); return
+    all_df, adf = kloui_page_data(run, flow_parquet)
+    if all_df is None:
+        st.warning("scores_all.csv has no cid column."); return
 
-    have_pq = os.path.exists(flow_parquet)
-    pq_df = load_flow_parquet(flow_parquet) if have_pq else None
-    if have_pq:
-        keep = [c for c in ["conn_id", "protocol", "src_port", "dst_port"] if c in pq_df.columns]
-        meta = (pq_df[pq_df["conn_id"].astype(str).isin(scores["cid"].astype(str))][keep]
-                .drop_duplicates("conn_id"))
-        scores = scores.merge(meta, left_on=scores["cid"].astype(str),
-                              right_on=meta["conn_id"].astype(str), how="left", suffixes=("", "_m"))
-    else:
-        st.warning(f"Flow data parquet not found: `{flow_parquet}` — table only.")
+    flow_page_metrics(all_df, adf)
+    flow_anomaly_table(adf)
 
-    anom = scores[scores["sig_anomaly"] == True]
-    c = st.columns(3)
-    c[0].metric("Flows scored", f"{len(scores):,}")
-    c[1].metric("Flagged as suspicious", f"{len(anom):,}")
-    c[2].metric("Splits", f"{scores['split'].nunique():,}")
+    # channels: union over the splits' summary.txt (each split records the channels it used)
+    all_ch = []
+    for sp in sorted(all_df["split"].dropna().unique()):
+        for ch in split_read_summary(run, sp)[0]:
+            if ch not in all_ch:
+                all_ch.append(ch)
 
-    st.sidebar.header("Filters")
-    prot = st.sidebar.selectbox("Protocol", ["All"] + sorted(anom["protocol"].dropna().astype(str).unique())) \
-        if "protocol" in anom.columns else "All"
-    ports = sorted(set(anom.get("src_port", pd.Series(dtype=str)).dropna().astype(str)) |
-                   set(anom.get("dst_port", pd.Series(dtype=str)).dropna().astype(str)))
-    port = st.sidebar.selectbox("Port", ["All"] + ports)
-    fa = anom.copy()
-    if prot != "All" and "protocol" in fa.columns:
-        fa = fa[fa["protocol"].astype(str) == prot]
-    if port != "All":
-        fa = fa[(fa.get("src_port", pd.Series(index=fa.index)).astype(str) == port) |
-                (fa.get("dst_port", pd.Series(index=fa.index)).astype(str) == port)]
+    def normals_fn(row):
+        """Reference normals of the SAME device maker + split, closest to the threshold first."""
+        m = ((all_df["oui"].astype(str) == str(row.get("oui"))) & (all_df["split"] == row["split"]) &
+             (~all_df["_flag"]))
+        if "set" in all_df.columns:
+            m &= all_df["set"].astype(str) == "A"
+        return all_df[m].sort_values("D_i", ascending=False)["conn_id"].tolist()
 
-    pairs = fa[["oui", "split"]].drop_duplicates().sort_values(["oui", "split"])
-    opts = [f"{r['oui']} ({r['split']})" for _, r in pairs.iterrows()]
-    st.sidebar.header("Flagged OUIs")
-    if not opts:
-        st.sidebar.write("No flagged OUIs match the filters."); return
-    sel = st.sidebar.selectbox("Select OUI", opts)
-    sel_oui, sel_split = sel.split(" (")[0], sel.split(" (")[1][:-1]
-    st.subheader(f"OUI: {sel_oui}  |  Split: {sel_split}")
+    def scope_group(row):
+        m = (all_df["oui"].astype(str) == str(row.get("oui"))) & (all_df["split"] == row["split"])
+        return all_df.loc[m, "D_i"], all_df.loc[m, "_flag"]
 
-    channels_all, holdout = split_read_summary(run, sel_split)
-    st.sidebar.header("Display")
-    channels = st.sidebar.multiselect("Channels", channels_all, default=channels_all)
-    max_flows = st.sidebar.slider("Max flows per section", 1, 20, 6)
-    row_h = st.sidebar.slider("Row height (px)", 60, 220, 70, step=5)
-    if not channels:
-        st.warning("Select at least one channel."); return
+    def scope_split(row):
+        m = all_df["split"] == row["split"]
+        return all_df.loc[m, "D_i"], all_df.loc[m, "_flag"]
 
-    af = scores[(scores["sig_anomaly"] == True) & (scores["oui"] == sel_oui) & (scores["split"] == sel_split)]
-    af = af.sort_values(["region_id", "D_i"], ascending=[True, False]).head(max_flows)
-    na = scores[(scores["oui"] == sel_oui) & (scores["split"] == sel_split) &
-                (scores["sig_anomaly"] == False) & (scores.get("set", "A") == "A")]
-    na = na.sort_values("D_i", ascending=False).head(max_flows)
-    t_anom = [{"cid": str(r["cid"]), "d": r["D_i"], "tag": f"R{r.get('region_id', '?')}"} for _, r in af.iterrows()]
-    t_norm = [{"cid": str(r["cid"]), "d": r["D_i"], "tag": f"#{i+1}"} for i, (_, r) in enumerate(na.iterrows())]
+    def scope_all(row):
+        return all_df["D_i"], all_df["_flag"]
 
-    if not have_pq:
-        st.dataframe(af, use_container_width=True, height=340); return
-
-    flows = get_flow_frames(flow_parquet, [t["cid"] for t in t_anom + t_norm], channels)
-    st.caption(f"Channels: {', '.join(channels)}  ·  dotted line = holdout start ({holdout} bins before end).  "
-               f"Red = flagged, blue = the most borderline normal flows for comparison.")
-    # stacked one below the other (not side by side)
-    st.markdown(f"#### 🔴 Flagged flows ({len(t_anom)})")
-    fig = plot_split_compact(t_anom, flows, channels, TH["kde"], holdout, row_h)
-    show_scroll(fig) if fig else st.write("No flagged flows.")
-    st.markdown(f"#### 🔵 Most borderline normal flows ({len(t_norm)})")
-    fig = plot_split_compact(t_norm, flows, channels, TH["normal"], holdout, row_h)
-    show_scroll(fig) if fig else st.write("No normal flows.")
-
-    st.divider()
-    st.markdown("### 🔍 Inspect a flow (all channels)")
-    allt = ([("FLAGGED", t, TH["kde"]) for t in t_anom] + [("normal", t, TH["normal"]) for t in t_norm])
-    allt = [x for x in allt if x[1]["cid"] in flows]
-    if allt:
-        labs = []
-        for kind, t, _ in allt:
-            f = flows[t["cid"]]
-            labs.append(f"{kind} {t['tag']} | {f['protocol']} {f['src_port']}→{f['dst_port']} "
-                        f"| D={t['d']:.2e} | {t['cid'][:18]}")
-        ch = st.selectbox("Choose a flow", labs, index=None, placeholder="Select a flow…")
-        if ch is not None:
-            kind, t, color = allt[labs.index(ch)]
-            t = {**t, "tag": f"{kind} {t['tag']}"}
-            show(plot_flow_detail(t, flows[t["cid"]], channels, color, holdout))
-    else:
-        st.write("No flows available to inspect.")
+    flow_compare_section(
+        adf=adf, all_df=all_df, score_col="D_i", score_label="D_i",
+        group_label="Device maker (OUI · vendor) · split", normals_fn=normals_fn,
+        normals_note="normal flows of the same device maker and split, closest to the threshold first",
+        dist_scopes={"same device maker · split": scope_group, "whole split": scope_split,
+                     "all flows in this run": scope_all},
+        flow_parquet=flow_parquet, bin_freq="1min", all_ch=all_ch or ["packet_count"], key="kloui_",
+        default_id=DEFAULT_PICK.get("kloui"),
+        dist_help=("**same device maker · split** — only the flows of this OUI in this split: the group whose "
+                   "baseline the flow's D_i was computed against (the fairest comparison).  \n"
+                   "**whole split** — every device maker in this split: how the flow ranks among all flows of that "
+                   "split.  \n"
+                   "**all flows in this run** — every split together; the splits have different baselines and "
+                   "thresholds, so use it only as overall context."))
 
 
 # ============================================================================
@@ -1287,29 +1920,28 @@ def sliding_summary(runs_dir):
     return pd.concat(dfs, ignore_index=True) if dfs else pd.DataFrame()
 
 
+def _as_bool(v):
+    """Vectorized 'True'/'1'/'1.0' -> bool for a flag column (already-bool columns pass through)."""
+    if v.dtype == bool:
+        return v
+    return v.astype(str).str.strip().str.lower().isin(("true", "1", "1.0"))
+
+
 @st.cache_data(show_spinner=False)
 def sliding_load_scores(path):
-    df = pd.read_csv(path)
+    df = fast_read_csv(path)
     df["datetime"] = pd.to_datetime(df["datetime"], errors="coerce")
     for c in df.columns:
         if c.startswith("is_anom"):
-            df[c] = df[c].map(lambda v: str(v).strip().lower() in ("true", "1", "1.0")).astype(bool)
+            df[c] = _as_bool(df[c])
     return df
 
 
-def sliding_plot(df, flag_col, title, col_w=1400, row_h=440):
+def sliding_plot(df, flag_col, title, col_w=1400, row_h=560):
     fig = go.Figure()
-    # prediction band
-    fig.add_trace(GL(x=df["datetime"], y=df["upper"], mode="lines", line=dict(width=0),
-                     showlegend=False, hoverinfo="skip"))
-    fig.add_trace(GL(x=df["datetime"], y=df["lower"], mode="lines", line=dict(width=0),
-                     fill="tonexty", fillcolor=TH["shade_kl"], name="prediction interval",
-                     hoverinfo="skip"))
+    # only the real series shape + anomaly points (forecast line and prediction band removed as unhelpful)
     fig.add_trace(GL(x=df["datetime"], y=df["truth"], mode="lines",
                      line=dict(color=TH["normal"], width=1), name="actual",
-                     hovertemplate="%{x|%m-%d %H:%M}<br>%{y:.4g}<extra></extra>"))
-    fig.add_trace(GL(x=df["datetime"], y=df["pred"], mode="lines",
-                     line=dict(color=TH["kl"], width=1), name="forecast (median)",
                      hovertemplate="%{x|%m-%d %H:%M}<br>%{y:.4g}<extra></extra>"))
     if flag_col in df.columns and df[flag_col].any():
         a = df[df[flag_col]]
@@ -1319,10 +1951,12 @@ def sliding_plot(df, flag_col, title, col_w=1400, row_h=440):
                          hovertemplate="anomaly<br>%{x|%m-%d %H:%M}<br>%{y:.4g}<extra></extra>"))
     fig.update_xaxes(showgrid=True, gridcolor=TH["grid"], linecolor=TH["grid"], tickfont=dict(size=9, color=TH["fg"]))
     fig.update_yaxes(showgrid=True, gridcolor=TH["grid"], linecolor=TH["grid"], tickfont=dict(size=9, color=TH["fg"]), zeroline=False)
-    fig.update_layout(height=row_h, width=col_w, margin=dict(l=55, r=15, t=45, b=35),
+    fig.update_layout(height=row_h, width=col_w, margin=dict(l=55, r=15, t=78, b=35),
                       paper_bgcolor=TH["bg"], plot_bgcolor=TH["bg"], font=FONT, hovermode="x unified",
-                      legend=dict(orientation="h", yanchor="bottom", y=1.02, x=0, font=dict(size=10)),
-                      title=dict(text=title, font=dict(size=12, color=TH["fg"])))
+                      legend=dict(orientation="h", yanchor="bottom", y=1.015, x=0, xanchor="left",
+                                  font=dict(size=10), bgcolor="rgba(0,0,0,0)"),
+                      title=dict(text=title, x=0, xanchor="left", xref="paper", y=1, yanchor="top",
+                                 yref="container", pad=dict(t=6), font=dict(size=12, color=TH["fg"])))
     return fig
 
 
@@ -1345,87 +1979,115 @@ def sliding_load_meta(series_dir):
         return {}
 
 
-def sliding_windows_plot(series_df, stream, meta, flag_col, sel_win, title, col_w=1400, row_h=470):
-    """Zoom to ONE window only: context shown as the blue actual line; horizon shown with the blue
-    actual line + the orange forecast (+ prediction band) + anomaly markers. Nothing outside this
-    window is drawn, so the forecast no longer appears to 'leave' the horizon."""
-    C = int(meta.get("context", 0))
-    H = int(meta.get("horizon", 0))
-    starts = meta.get("starts", [])
+def sliding_windows_plot(series_df, stream, meta, flag_col, sel_win, title, col_w=1400, row_h=560):
+    """Zoom to ONE window only: the blue actual line over context + horizon, with red ○ anomaly
+    markers on the horizon. Forecast line and prediction band were removed as unhelpful; nothing
+    outside this window is drawn."""
+    def _as_int(v, d=0):
+        try:
+            return int(v)
+        except (TypeError, ValueError):
+            return d
+    # context/horizon can be absent or null depending on windowing: 'full' stores C_eff instead of
+    # context, and some runs omit them — coerce defensively so int(None) never crashes the page.
+    C = _as_int(meta.get("context", meta.get("C_eff")), 0)
+    H = _as_int(meta.get("horizon"), 0)
+    starts = meta.get("starts", []) or []
     t = series_df["datetime"].to_numpy()
-    y = series_df["actual"].to_numpy()
+    if "actual" in series_df.columns:
+        y = series_df["actual"].to_numpy()
+    elif meta.get("target") in series_df.columns:
+        y = series_df[meta["target"]].to_numpy()
+    else:
+        y = np.zeros(len(t))
+    n = len(t)
     fig = go.Figure()
-    if not starts or sel_win is None or not (0 <= sel_win < len(starts)) or len(t) == 0:
+    if not starts or sel_win is None or not (0 <= sel_win < len(starts)) or n == 0:
         fig.update_layout(height=row_h, width=col_w, paper_bgcolor=TH["bg"], plot_bgcolor=TH["bg"],
-                          title=dict(text="No window to show", font=dict(size=12, color=TH["fg"])))
+                          title=dict(text="No window to show for this series.", font=dict(size=12, color=TH["fg"])))
         return fig
+    # window start index: accept an integer bin index OR a timestamp (locate it in t)
     s = starts[sel_win]
-    c0, c1 = max(0, s - C), s                       # context [c0, c1)
-    h0, h1 = s, min(len(t), s + H)                   # horizon [h0, h1)
+    if isinstance(s, (int, np.integer, float)) and not isinstance(s, bool):
+        s = int(s)
+    else:
+        try:
+            s = int(np.searchsorted(t, np.datetime64(pd.to_datetime(s))))
+        except Exception:
+            s = _as_int(s, 0)
+    s = max(0, min(n - 1, s))
+    c0 = max(0, s - C) if C > 0 else 0               # context [c0, s); C unknown (full) -> all before s
+    c1 = s
+    h0 = s
+    h1 = min(n, s + H) if H > 0 else n               # horizon [s, h1); H unknown -> to end of series
+    if h1 <= h0:
+        h1 = min(n, h0 + 1)
 
     # horizon rows of THIS window only (window column is reliable for non-overlapping windows)
     if "window" in stream.columns:
         hz = stream[stream["window"] == sel_win]
     else:
-        hz = stream[(stream["datetime"] >= t[h0]) & (stream["datetime"] <= t[min(len(t) - 1, h1 - 1)])]
+        hz = stream[(stream["datetime"] >= t[h0]) & (stream["datetime"] <= t[h1 - 1])]
 
-    # prediction interval band — horizon only
-    if len(hz):
-        fig.add_trace(GL(x=hz["datetime"], y=hz["upper"], mode="lines", line=dict(width=0),
-                         showlegend=False, hoverinfo="skip"))
-        fig.add_trace(GL(x=hz["datetime"], y=hz["lower"], mode="lines", line=dict(width=0),
-                         fill="tonexty", fillcolor=TH["shade_kl"], name="prediction interval", hoverinfo="skip"))
-    # actual (blue) over context + horizon
+    # actual (blue) over context + horizon — only the real series shape
     fig.add_trace(GL(x=t[c0:h1], y=y[c0:h1], mode="lines+markers", line=dict(color=TH["normal"], width=1.5),
                      marker=dict(size=4), name="actual",
                      hovertemplate="%{x|%m-%d %H:%M}<br>actual %{y:.4g}<extra></extra>"))
-    # forecast (orange) + anomalies — horizon only
+    # anomaly points — horizon only (forecast line + prediction band removed as unhelpful)
     if len(hz):
-        fig.add_trace(GL(x=hz["datetime"], y=hz["pred"], mode="lines+markers", line=dict(color=TH["kl"], width=1.5),
-                         marker=dict(size=4), name="forecast (median)",
-                         hovertemplate="%{x|%m-%d %H:%M}<br>forecast %{y:.4g}<extra></extra>"))
         if flag_col and flag_col in hz.columns and hz[flag_col].any():
             a = hz[hz[flag_col]]
             fig.add_trace(GL(x=a["datetime"], y=a["truth"], mode="markers",
                              marker=dict(color=TH["kde"], size=11, symbol="circle-open", line=dict(width=2)),
                              name=f"anomaly ({int(hz[flag_col].sum())})",
                              hovertemplate="anomaly<br>%{x|%m-%d %H:%M}<br>%{y:.4g}<extra></extra>"))
-    # light shading to mark the two regions
-    fig.add_vrect(x0=t[c0], x1=t[max(c0, c1 - 1)], fillcolor=TH["shade_both"], line_width=0, layer="below",
-                  annotation_text="context", annotation_position="top left", annotation_font=dict(size=10, color=TH["fg"]))
-    fig.add_vrect(x0=t[h0], x1=t[min(len(t) - 1, h1 - 1)], fillcolor=TH["shade_kde"], line_width=0, layer="below",
-                  annotation_text="horizon", annotation_position="top right", annotation_font=dict(size=10, color=TH["fg"]))
-    fig.update_xaxes(range=[t[c0], t[min(len(t) - 1, h1 - 1)]], showgrid=True, gridcolor=TH["grid"],
+    # the two regions, CONTIGUOUS (the boundary is the first forecast bin), in neutral colours so they never
+    # read as "anomaly": grey = context (what the model sees), amber = horizon (what it predicts).
+    n_ctx, n_hz = c1 - c0, h1 - h0
+    t_end = t[min(len(t) - 1, h1 - 1)]
+    if n_ctx > 0:
+        fig.add_vrect(x0=t[c0], x1=t[h0], fillcolor=CTX_FILL, line_width=0, layer="below")
+        fig.add_annotation(x=t[c0], y=1, xref="x", yref="paper", xanchor="left", yanchor="top", showarrow=False,
+                           text=f"<b>CONTEXT</b> · {n_ctx} bins", font=dict(size=11, color=TH["fg"]),
+                           bgcolor="rgba(0,0,0,0)")
+    fig.add_vrect(x0=t[h0], x1=t_end, fillcolor=HZ_FILL, line_width=0, layer="below")
+    fig.add_annotation(x=t[h0], y=1, xref="x", yref="paper", xanchor="left", yanchor="top", showarrow=False,
+                       text=f" <b>HORIZON</b> · {n_hz} bins", font=dict(size=11, color=TH["fg"]))
+    fig.add_shape(type="line", x0=t[h0], x1=t[h0], y0=0, y1=1, xref="x", yref="paper",
+                  line=dict(color=HZ_EDGE, width=1.5))
+    # legend entries for the two regions (shapes don't appear in a legend on their own)
+    if n_ctx > 0:
+        fig.add_trace(go.Scatter(x=[None], y=[None], mode="markers", name=f"context — {n_ctx} past bins the model sees",
+                                 marker=dict(symbol="square", size=13, color=CTX_LEG)))
+    fig.add_trace(go.Scatter(x=[None], y=[None], mode="markers",
+                             name=f"horizon — {n_hz} bins it predicts (only these are scored)",
+                             marker=dict(symbol="square", size=13, color=HZ_LEG)))
+    fig.update_xaxes(range=[t[c0], t_end], showgrid=True, gridcolor=TH["grid"],
                      linecolor=TH["grid"], tickfont=dict(size=9, color=TH["fg"]))
     fig.update_yaxes(showgrid=True, gridcolor=TH["grid"], linecolor=TH["grid"], tickfont=dict(size=9, color=TH["fg"]), zeroline=False)
-    fig.update_layout(height=row_h, width=col_w, margin=dict(l=55, r=15, t=45, b=35),
+    fig.update_layout(height=row_h, width=col_w, margin=dict(l=55, r=15, t=78, b=35),
                       paper_bgcolor=TH["bg"], plot_bgcolor=TH["bg"], font=FONT, hovermode="x unified",
-                      legend=dict(orientation="h", yanchor="bottom", y=1.02, x=0, font=dict(size=10)),
-                      title=dict(text=title, font=dict(size=12, color=TH["fg"])))
+                      legend=dict(orientation="h", yanchor="bottom", y=1.015, x=0, xanchor="left",
+                                  font=dict(size=10), bgcolor="rgba(0,0,0,0)"),
+                      title=dict(text=title, x=0, xanchor="left", xref="paper", y=1, yanchor="top",
+                                 yref="container", pad=dict(t=6), font=dict(size=12, color=TH["fg"])))
     return fig
 
 
 def sliding_features_plot(series_df, stream, flag_col, channels, target, title, col_w=1400):
     """One stacked row per feature channel (shared x). Only the target row carries the forecast
-    band + red ○ anomaly markers; the other channels are drawn as context (actual only)."""
+    band + red ○ anomaly markers; the other channels are drawn for reference (actual only)."""
     chans = [target] + [c for c in channels if c != target]
     n = len(chans)
-    titles = [(f"★ {c}  —  forecast + anomalies" if c == target else c) for c in chans]
+    titles = [(f"★ {c}  —  anomalies" if c == target else c) for c in chans]
     fig = make_subplots(rows=n, cols=1, shared_xaxes=True, subplot_titles=titles,
                         vertical_spacing=min(0.07, 0.5 / max(1, n)))
     for i, ch in enumerate(chans, start=1):
         if ch == target:
-            fig.add_trace(GL(x=stream["datetime"], y=stream["upper"], mode="lines",
-                             line=dict(width=0), showlegend=False, hoverinfo="skip"), row=i, col=1)
-            fig.add_trace(GL(x=stream["datetime"], y=stream["lower"], mode="lines", line=dict(width=0),
-                             fill="tonexty", fillcolor=TH["shade_kl"], name="prediction interval",
-                             hoverinfo="skip"), row=i, col=1)
+            # only the real series shape + anomaly points (forecast line + prediction band removed)
             yact = series_df[ch] if ch in series_df.columns else series_df.get("actual")
             fig.add_trace(GL(x=series_df["datetime"], y=yact, mode="lines",
                              line=dict(color=TH["normal"], width=1), name="actual",
-                             hovertemplate="%{x|%m-%d %H:%M}<br>%{y:.4g}<extra></extra>"), row=i, col=1)
-            fig.add_trace(GL(x=stream["datetime"], y=stream["pred"], mode="lines",
-                             line=dict(color=TH["kl"], width=1), name="forecast (median)",
                              hovertemplate="%{x|%m-%d %H:%M}<br>%{y:.4g}<extra></extra>"), row=i, col=1)
             if flag_col and flag_col in stream.columns and stream[flag_col].any():
                 a = stream[stream[flag_col]]
@@ -1623,13 +2285,12 @@ def sliding_render_series(scores_path, sel_flag, label, key_prefix="", allow_win
         show_all = len(chans) > 1 and st.checkbox("Show all model-input channels", value=True,
                                                   key=key_prefix + "allfeat")
         if show_all:
-            st.caption(f"One row per **model-input channel** ({', '.join(chans)}). The forecast band + "
-                       f"red ○ anomalies are on the target (**{target}**) only; the other channels were fed "
-                       f"to the multivariate model and are shown as context (actual only).")
+            st.caption(f"One row per **model-input channel** ({', '.join(chans)}). The red ○ anomalies are "
+                       f"on the target (**{target}**) only; the other channels were fed "
+                       f"to the multivariate model and are shown for reference (actual only).")
             show_scroll(sliding_features_plot(sdf_full, df, flag_col, chans, target, label))
         else:
-            st.caption("Blue = actual, orange = forecast (median), shaded = prediction interval, "
-                       "red ○ = flagged by the selected method.")
+            st.caption("Blue = actual (real series), red ○ = flagged by the selected method.")
             show_scroll(sliding_plot(df, flag_col, label))
     else:
         if sdf_full.empty or not meta.get("starts"):
@@ -1638,46 +2299,59 @@ def sliding_render_series(scores_path, sel_flag, label, key_prefix="", allow_win
             show_scroll(sliding_plot(df, flag_col, label))
         else:
             starts = meta["starts"]
-            sel_win = st.slider("Window (context + horizon)", 0, max(0, len(starts) - 1), 0,
-                                key=key_prefix + "win")
-            st.caption(f"Window {sel_win} of {len(starts) - 1} — only this window is shown.  "
-                       f"Blue = actual (context {meta.get('context', '?')} bins + horizon {meta.get('horizon', '?')} bins), "
-                       f"orange = forecast over the horizon, shaded = prediction interval, red ○ = anomaly.")
-            show_scroll(sliding_windows_plot(sdf_full, df, meta, flag_col, sel_win,
-                                             f"{label} · window {sel_win}/{len(starts)-1}"))
-
-    # per-method verdicts for this series: for every point flagged by >=1 method (or the active
-    # flag), show each method's decision (m0..m5), the consensus, votes and score.
-    method_cols = [c for c in df.columns if c.startswith("is_anom_m")]
-    if method_cols or (flag_col in df.columns):
-        import numpy as _np
-        any_anom = df[method_cols].any(axis=1) if method_cols else _np.zeros(len(df), dtype=bool)
-        mask = any_anom | (df[flag_col] if flag_col in df.columns else False)
-        n_hit = int(_np.asarray(mask).sum())
-
-        # per-method summary line (count + % of evaluated points)
-        if method_cols:
-            summ = " · ".join(f"**{c.replace('is_anom_', '')}**: {int(df[c].sum())}" for c in method_cols)
-            st.caption(f"What each method declared for this series (of {len(df)} evaluated points) — {summ}")
-
-        with st.expander(f"Per-method verdicts — {n_hit} point(s) flagged by ≥1 method", expanded=False):
-            if n_hit == 0:
-                st.write("No method flagged any point in this series.")
+            n_win = len(starts)
+            # st.slider needs min<max, so only show it when there is more than one window
+            # (full mode and single-chunk series have exactly one — that used to crash the page here).
+            if n_win <= 1:
+                sel_win = 0
+                st.caption("This representation has a **single window** for this series.")
             else:
-                sc_col = next((c for c in df.columns if c.startswith("score_m")), None)
-                base = [c for c in ["datetime", "truth", "pred", "lower", "upper"] if c in df.columns]
-                extra = (["is_anom_consensus"] if "is_anom_consensus" in df.columns else []) + \
-                        (["votes"] if "votes" in df.columns else []) + ([sc_col] if sc_col else [])
-                tbl = df[mask][base + method_cols + extra].copy()
-                tbl = tbl.rename(columns={c: c.replace("is_anom_", "") for c in method_cols})
-                if "is_anom_consensus" in tbl.columns:
-                    tbl = tbl.rename(columns={"is_anom_consensus": "consensus"})
-                if sc_col:
-                    tbl = tbl.sort_values(sc_col, ascending=False)
-                st.dataframe(tbl, use_container_width=True, height=320, hide_index=True)
-                st.caption("Each m0–m5 column = that method's verdict for the point (checked = anomaly). "
-                           "`consensus` = current consensus rule, `votes` = how many methods agreed, "
-                           "`score_m*` = normalized forecast error.")
+                sel_win = st.slider("Window (context + horizon)", 0, n_win - 1, 0, key=key_prefix + "win")
+            _C = meta.get("context") or meta.get("C_eff") or "?"
+            _H = meta.get("horizon") or "?"
+            st.caption(f"Window {sel_win} of {n_win - 1} — only this window is shown. "
+                       f"**Grey band = context** (the past bins the model is given), **amber band = horizon** "
+                       f"(the bins it forecasts — anomalies can only be flagged here). Blue = actual, red ○ = "
+                       f"anomaly. Configured: context C = {_C}, horizon H = {_H} bins (the band can be shorter "
+                       f"at the start/end of the series).")
+            try:
+                show_scroll(sliding_windows_plot(sdf_full, df, meta, flag_col, sel_win,
+                                                 f"{label} · window {sel_win}/{len(starts)-1}"))
+            except Exception as e:
+                st.warning(f"Couldn't draw this window ({type(e).__name__}: {e}). "
+                           f"Showing the whole-series stream instead.")
+                show_scroll(sliding_plot(df, flag_col, label))
+
+    # distribution of the anomaly score behind the highlighted method (or the normalized forecast error)
+    with st.expander("📊 Anomaly-score distribution for this series", expanded=True):
+        sname = f"score_{sel_flag}"
+        if sname in df.columns and pd.to_numeric(df[sname], errors="coerce").notna().any():
+            vals, lab = pd.to_numeric(df[sname], errors="coerce"), f"{sel_flag} score"
+        elif {"truth", "pred"} <= set(df.columns):
+            rng_ = float(df["truth"].max() - df["truth"].min()) or 1.0
+            vals = (df["truth"] - df["pred"]).abs() / rng_
+            lab = "normalized forecast error |actual − forecast| / range"
+        else:
+            vals, lab = None, None
+        if vals is not None and flag_col in df.columns:
+            fl = df[flag_col].to_numpy(dtype=bool)
+            thr = float(vals[fl].min()) if fl.any() and vals[fl].notna().any() else None
+            render_score_distribution(vals, fl, lab, thr=thr, thr_label="lowest flagged",
+                                      title=f"Distribution of {lab} — highlight: {sel_flag}")
+            st.caption("Red = bins flagged by the highlighted method, blue = the rest. "
+                       + ("(consensus has no score of its own — the normalized forecast error is shown.)"
+                          if sel_flag == "consensus" else ""))
+        else:
+            st.caption("No score column in this series' results.")
+
+    # per-method count summary for this series (a one-line caption, not a score table)
+    method_cols = [c for c in df.columns if c.startswith("is_anom_m")]
+    if method_cols:
+        summ = " · ".join(f"**{c.replace('is_anom_', '')}** {int(df[c].sum())}" for c in method_cols)
+        if "is_anom_consensus" in df.columns:
+            summ += f" · **consensus** {int(df['is_anom_consensus'].sum())}"
+        live_tag = " (✎ recomputed live)" if live_on else ""
+        st.caption(f"Anomalies per method over this series' {len(df)} evaluated points{live_tag} — {summ}")
 
 
 @st.cache_data(show_spinner=False)
@@ -1697,13 +2371,114 @@ def sliding_rep_info(tag_dir):
 WIN_LABEL = {"causal": "causal (sliding)", "chunks": "chunks (no sliding)", "full": "full series (no sliding)"}
 
 
+SLIDING_METHODS = ("m0", "m1", "m2", "m3", "m4", "m5")
+
+
+def _read_flag_bits(path):
+    """One series -> (uint8 per bin, bit i = is_anom_m{i}; bitmask of the methods present in the file).
+    Reads ONLY the six flag columns (not the whole scores file)."""
+    want = [f"is_anom_{m}" for m in SLIDING_METHODS]
+    try:
+        with open(path) as fh:
+            hdr = fh.readline().strip().split(",")
+        use = [c for c in want if c in hdr]
+        if not use:
+            return np.zeros(0, np.uint8), 0
+        d = fast_read_csv(path, usecols=use)
+    except Exception:
+        return np.zeros(0, np.uint8), 0
+    bits, present = np.zeros(len(d), np.uint8), 0
+    for i, m in enumerate(SLIDING_METHODS):
+        c = f"is_anom_{m}"
+        if c in d.columns:
+            bits |= _as_bool(d[c]).to_numpy(dtype=np.uint8) << i
+            present |= 1 << i
+    return bits, present
+
+
+@st.cache_resource(show_spinner="Reading the anomaly flags of every series (first time only)…")
+def sliding_flag_bits(base):
+    """{(connection, target): (bits, present)} for every series of a representation. Read in parallel,
+    once; also kept in <project>/.dashboard_cache so a restart doesn't re-read thousands of files
+    (invalidated automatically when any scores file changes)."""
+    import hashlib
+    import pickle
+    from concurrent.futures import ThreadPoolExecutor
+    lst = sliding_list(base)
+    keys = [(str(r.connection), str(r.target)) for r in lst.itertuples(index=False)]
+    paths = lst["path"].tolist()
+    sig = []
+    for pth in paths:
+        try:
+            sig.append(os.stat(pth).st_mtime_ns)
+        except OSError:
+            sig.append(0)
+    sig = hashlib.md5(repr((paths, sig)).encode()).hexdigest()
+    cache_f = os.path.join(PROJECT_ROOT, ".dashboard_cache",
+                           "flags_" + hashlib.md5(os.path.abspath(base).encode()).hexdigest() + ".pkl")
+    try:
+        with open(cache_f, "rb") as fh:
+            saved = pickle.load(fh)
+        if saved.get("sig") == sig:
+            return saved["bits"]
+    except Exception:
+        pass
+    with ThreadPoolExecutor(max_workers=min(16, (os.cpu_count() or 4) * 2)) as ex:
+        res = list(ex.map(_read_flag_bits, paths))
+    out = dict(zip(keys, res))
+    try:
+        os.makedirs(os.path.dirname(cache_f), exist_ok=True)
+        with open(cache_f, "wb") as fh:
+            pickle.dump({"sig": sig, "bits": out}, fh)
+    except Exception:
+        pass                      # read-only project dir: just keep the in-memory cache
+    return out
+
+
+@st.cache_data(show_spinner=False)
+def sliding_consensus_counts(base, methods):
+    """Per series, the INTERSECTION consensus count = bins flagged by ALL the selected methods, read
+    from each series' saved per-method flags. This is what makes the Overview's 'consensus' consistent
+    with the metrics shown for a single series (the saved offline anom_consensus used a looser rule, so
+    it could come out LARGER than the individual methods, which an intersection never can).
+    Returns {(connection, target): count}. Cached per (base, methods)."""
+    want = 0
+    for m in methods:
+        if m in SLIDING_METHODS:
+            want |= 1 << SLIDING_METHODS.index(m)
+    out = {}
+    for k, (bits, present) in sliding_flag_bits(base).items():
+        need = want & present            # only the selected methods this series actually has
+        out[k] = int(((bits & need) == need).sum()) if need else 0
+    return out
+
+
+@st.cache_resource(show_spinner=False)
+def conn_oui_map(paths):
+    """conn_id -> OUI from the flow parquets used by the forecast representations (per-flow series)."""
+    out = {}
+    for pth in paths:
+        if pth and os.path.exists(pth):
+            mm = flow_meta_map(pth)
+            if "oui" in getattr(mm, "columns", []):
+                out.update({str(k): str(v) for k, v in mm["oui"].dropna().items()})
+    return out
+
+
+def series_oui(conn, omap):
+    """Device maker of a forecast series: the OUI token in an oui-router series name, else the conn_id's
+    OUI from the flow parquet; '' if unknown."""
+    return oui_in_name(conn) or omap.get(str(conn), "")
+
+
 def page_sliding():
-    st.title("Forecast anomalies")
+    st.title("Forecasting · sliding-window forecast")
     st.caption("Forecast-based anomalies (forecast_sliding_anomaly.py). Windowing per run: "
                "**causal** = sliding overlapping context; **chunks** = disjoint long windows (no sliding); "
                "**full** = one window per series, context = whole series − horizon (no sliding). "
                "A point far from the forecast / outside its interval is flagged.")
     page_help("sliding")
+    color_legend("forecast")
     st.sidebar.header("Data")
     runs_dir = st.sidebar.text_input("Runs dir (results/sliding)", DEF_SLIDING_RUNS)
     reps = sliding_reps(runs_dir)
@@ -1713,17 +2488,35 @@ def page_sliding():
     # filter representations by windowing type (causal = sliding; chunks/full = the no-sliding experiments)
     rep_info = {tag: sliding_rep_info(d) for tag, d in reps}
     wins_present = sorted({rep_info[t]["windowing"] for t, _ in reps})
-    if len(wins_present) > 1:
-        win_filter = st.sidebar.radio("Windowing", ["all"] + wins_present, horizontal=True,
-                                      format_func=lambda w: "all" if w == "all" else WIN_LABEL.get(w, w),
-                                      help="causal = sliding; chunks / full = the non-sliding experiments")
-        reps = [(t, d) for (t, d) in reps if win_filter == "all" or rep_info[t]["windowing"] == win_filter]
-        if not reps:
-            st.warning("No representations match this windowing filter."); return
+    win_order = [w for w in ("causal", "chunks", "full") if w in wins_present] + \
+        [w for w in wins_present if w not in ("causal", "chunks", "full")]
+    # open on DEFAULT_FORECAST_SERIES: the windowing / representation that contain it (causal preferred)
+    _dc, _dt = DEFAULT_FORECAST_SERIES
+    def_tags = sorted([t for t, d in reps if os.path.isfile(os.path.join(d, _dc, _dt, "sliding_scores.csv"))],
+                      key=lambda t: (win_order.index(rep_info[t]["windowing"])
+                                     if rep_info[t]["windowing"] in win_order else 99, t))
+    _wdef = win_order.index(rep_info[def_tags[0]]["windowing"]) \
+        if def_tags and rep_info[def_tags[0]]["windowing"] in win_order else 0
+    if len(win_order) > 1:
+        win_filter = st.sidebar.radio("Windowing", win_order, index=_wdef, horizontal=False,
+                                      format_func=lambda w: WIN_LABEL.get(w, w),
+                                      help="Each windowing is a separate experiment (different preprocessing of "
+                                           "the series), so they are never mixed: pick one.")
+    else:
+        win_filter = win_order[0] if win_order else None
+    if win_filter is not None:
+        reps = [(t, d) for (t, d) in reps if rep_info[t]["windowing"] == win_filter]
+    allowed_tags = {t for t, _ in reps}
+    if not reps:
+        st.warning("No representations for this windowing."); return
+    # conn_id -> OUI (device maker) from the flow parquets these representations used
+    _paths = tuple(dict.fromkeys([os.path.join(DATA_DIR, rep_info[t]["data"]) for t, _ in reps
+                                  if rep_info[t].get("data")] + [DEF_FLOW_PARQUET]))
+    omap = conn_oui_map(_paths)
 
     # which flag to highlight (shared by both modes)
     flag_opts = ["consensus", "m0", "m1", "m2", "m3", "m4", "m5"]
-    sel_flag = st.sidebar.selectbox("Highlight", flag_opts, index=0)
+    sel_flag = st.sidebar.selectbox("Highlight", flag_opts, index=flag_opts.index("m5"))   # default: method 5
     anom_col = "anom_consensus" if sel_flag == "consensus" else f"anom_{sel_flag}"
 
     # live thresholds: recompute EVERY method (m0..m5) + consensus in-app at the thresholds below.
@@ -1775,7 +2568,8 @@ def page_sliding():
 
     # ---- Compare one flow across representations (same conn_id in flow_1min / flow_5min / ...) ----
     if mode.startswith("Compare"):
-        idx = sliding_index(runs_dir)
+        idx = {k: {t: pth for t, pth in v.items() if t in allowed_tags} for k, v in sliding_index(runs_dir).items()}
+        idx = {k: v for k, v in idx.items() if v}
         if not idx:
             st.warning("No series found."); return
         flows = sorted(idx.keys(), key=lambda k: (-len(idx[k]), k[0], k[1]))  # most-represented first
@@ -1786,13 +2580,16 @@ def page_sliding():
             st.info("No flow is present in more than one representation yet. Re-run the other representations "
                     "(they share conn_ids) so the same flow can be compared here. Showing all flows for now.")
             view_flows = flows
-        view_labels = [f"{c}  /  {t}   —  {len(idx[(c, t)])} rep: {', '.join(sorted(idx[(c, t)]))}"
+        view_labels = [f"{c}  /  {t}"
+                       + (f"  · {oui_vendor(series_oui(c, omap))}" if series_oui(c, omap) else "")
+                       + f"   —  {len(idx[(c, t)])} rep: {', '.join(sorted(idx[(c, t)]))}"
                        for (c, t) in view_flows]
         sel = st.sidebar.selectbox("Pick a flow", view_labels)
         conn, tgt = view_flows[view_labels.index(sel)]
         reps_here = idx[(conn, tgt)]
 
-        st.subheader(f"{conn}  ·  {tgt}")
+        _o = series_oui(conn, omap)
+        st.subheader(f"{conn}  ·  {tgt}" + (f"  ·  {oui_label(_o)}" if _o else ""))
         st.caption("Same flow, one block per representation — compare which points each binning (and its C/H) "
                    f"flags as anomalous. Highlight method: **{sel_flag}**.")
         chosen = st.multiselect("Representations to show", sorted(reps_here), default=sorted(reps_here))
@@ -1808,7 +2605,7 @@ def page_sliding():
             m = sliding_load_meta(os.path.dirname(reps_here[tag]))
             if live_th is not None:
                 d = sliding_apply_live(d, sliding_load_series(os.path.dirname(reps_here[tag])), live_th)
-            row = {"representation": tag, "C": m.get("context", ""), "H": m.get("horizon", ""),
+            row = {"representation": tag, "context C": m.get("context", ""), "horizon H": m.get("horizon", ""),
                    "win": m.get("windowing", "causal"), "eval_points": len(d)}
             for mm in ["m0", "m1", "m2", "m3", "m4", "m5"]:
                 if f"is_anom_{mm}" in d.columns:
@@ -1822,7 +2619,7 @@ def page_sliding():
 
         for tag in chosen:
             meta = sliding_load_meta(os.path.dirname(reps_here[tag]))
-            ch = (f" · C{meta.get('context', '?')} H{meta.get('horizon', '?')} · {meta.get('windowing', 'causal')}"
+            ch = (f" · context {meta.get('context', '?')} · horizon {meta.get('horizon', '?')} · {meta.get('windowing', 'causal')}"
                   if meta else "")
             st.markdown(f"### `{tag}`{ch}")
             sliding_render_series(reps_here[tag], sel_flag, f"{tag}  ·  {conn} · {tgt} · highlight: {sel_flag}",
@@ -1833,15 +2630,16 @@ def page_sliding():
     # ---- By representation (default) ----
     def rep_fmt(tag):
         i = rep_info.get(tag, {})
-        ch = f" C{i.get('context')} H{i.get('horizon')}" if i.get("context") else ""
+        ch = f" · context {i.get('context')} · horizon {i.get('horizon')}" if i.get("context") else ""
         return f"{tag}  ·  {WIN_LABEL.get(i.get('windowing', 'causal'), i.get('windowing'))}{ch}"
     rep_tags = [r[0] for r in reps]
-    rep_label = st.sidebar.selectbox("Representation", rep_tags, format_func=rep_fmt,
+    _rdef = next((rep_tags.index(t) for t in def_tags if t in rep_tags), 0)
+    rep_label = st.sidebar.selectbox("Representation", rep_tags, index=_rdef, format_func=rep_fmt,
                                      help="each run: windowing (causal=sliding, chunks/full=non-sliding) + C/H")
     base = dict(reps)[rep_label]
     _i = rep_info.get(rep_label, {})
     st.markdown(f"**Representation:** `{rep_label}`  ·  windowing: **{_i.get('windowing', 'causal')}**"
-                + (f"  ·  C{_i.get('context')} H{_i.get('horizon')}" if _i.get("context") else ""))
+                + (f"  ·  context **{_i.get('context')}** bins · horizon **{_i.get('horizon')}** bins" if _i.get("context") else ""))
     lst = sliding_list(base)
     if lst.empty:
         st.warning("No series in this representation."); return
@@ -1859,18 +2657,32 @@ def page_sliding():
             if not mmap.empty:
                 over["connection"] = over["connection"].astype(str)
                 over = over.merge(mmap, left_on="connection", right_index=True, how="left")
+        # recompute the consensus column as the TRUE intersection of the selected methods (consistent
+        # with the single-series metrics), replacing the saved offline value that could exceed the methods.
+        over = over.loc[:, ~over.columns.duplicated()].copy()   # drop any duplicate column labels first
+        over["connection"] = over["connection"].astype(str)
+        sel_methods = (live_th.get("cons_methods") if live_th else (cons["methods"] if cons else None)) \
+            or ["m0", "m1", "m2", "m3", "m4", "m5"]
+        cc = sliding_consensus_counts(base, tuple(sel_methods))
+        if "target" in over.columns:
+            over["anom_consensus"] = [cc.get((str(r.connection), str(r.target)), 0)
+                                      for r in over.itertuples(index=False)]
         count_cols = [c for c in over.columns if c.startswith("anom_")]
-        meta_cols = [c for c in ["protocol", "src_port", "dst_port"] if c in over.columns]
+        over["oui"] = [series_oui(c, omap) for c in over["connection"]]
+        over["vendor"] = over["oui"].map(oui_vendor)
+        meta_cols = [c for c in ["oui", "vendor", "protocol", "src_port", "dst_port"] if c in over.columns]
         show_cols = [c for c in ["connection", "target", "n_bins", "n_windows", "n_eval"] if c in over.columns] \
             + meta_cols + count_cols
-        disp = over[show_cols].rename(columns={c: ("consensus" if "consensus" in c else c.replace("anom_", ""))
-                                               for c in count_cols})
+        ren = {c: ("consensus" if c == "anom_consensus" else c.replace("anom_", "")) for c in count_cols}
+        disp = over[show_cols].rename(columns=ren)
+        disp = disp.loc[:, ~disp.columns.duplicated()]        # never leave duplicate labels for sort_values
+        renamed = [ren[c] for c in count_cols if ren[c] in disp.columns]
         sort_c = "consensus" if "consensus" in disp.columns else (
-            disp.columns[len(disp.columns) - 1] if count_cols else "connection")
-        st.dataframe(disp.sort_values(sort_c, ascending=False) if count_cols else disp,
-                     use_container_width=True, height=280)
-        st.caption("Anomaly counts are the saved offline values (per method m0–m5 and the consensus). "
-                   "Protocol/ports are looked up per conn_id from the flow parquet.")
+            renamed[-1] if renamed else ("connection" if "connection" in disp.columns else disp.columns[0]))
+        st.dataframe(disp.sort_values(sort_c, ascending=False), use_container_width=True, height=280)
+        st.caption(f"Per-method counts (m0–m5) are the saved offline values. **consensus** is recomputed here "
+                   f"as the intersection of {', '.join(sel_methods)} (bins all of them agree on), so it is always "
+                   f"≤ each method. OUI/vendor and protocol/ports are looked up per conn_id from the flow parquet.")
 
     # rank the series for the picker by the selected flag's count (from summary), else alphabetical
     lst = lst.copy()
@@ -1884,21 +2696,47 @@ def page_sliding():
             lst["rank"] = [m.get((r.connection, r.target), -1) for r in lst.itertuples(index=False)]
             lst = lst.sort_values("rank", ascending=False)
 
-    st.sidebar.header("Series")
-    # filter flows by router (router = conn_id prefix, e.g. "22101113e3ce_...")
-    lst["router"] = lst["connection"].astype(str).str.split("_", n=1).str[0]
+    # ---- router + series selection ON THE MAIN PAGE (not the sidebar) ----
+    lst["router"] = lst["connection"].astype(str).str.split("_", n=1).str[0]   # router = conn_id prefix
+    lst["oui"] = [series_oui(c, omap) for c in lst["connection"]]
+    lst["_group"] = [oui_label(o) if o else "(device maker unknown)" for o in lst["oui"]]
     routers = ["All"] + sorted(lst["router"].unique())
-    sel_router = st.sidebar.selectbox("Router", routers,
-                                      help="show only flows from one router (parsed from the conn_id prefix)")
+    st.markdown("#### Select a series")
+    scols = st.columns([1, 1.4, 2])
+    sel_router = scols[0].selectbox("Router", routers, help="show only flows from one router (conn_id prefix)")
     if sel_router != "All":
         lst = lst[lst["router"] == sel_router]
+    sel_group = scols[1].selectbox("Device maker (OUI · vendor)", ["All"] + sorted(lst["_group"].unique()),
+                                   help="Device maker = the OUI (first 3 bytes of the MAC) with its vendor name — "
+                                        "from the series name (oui×router) or the flow parquet (per-flow series).")
+    if sel_group != "All":
+        lst = lst[lst["_group"] == sel_group]
     if lst.empty:
-        st.warning("No series for this router."); return
-    labels = [f"{r.connection}  /  {r.target}" + (f"   [{int(r.rank)}]" if "rank" in lst.columns and r.rank >= 0 else "")
+        st.info("No series for this router / device maker."); return
+    labels = [f"{r.connection}  /  {r.target}"
+              + (f"  · {oui_vendor(r.oui)}" if r.oui else "")
+              + (f"   [{int(r.rank)}]" if "rank" in lst.columns and r.rank >= 0 else "")
               for r in lst.itertuples(index=False)]
-    sel = st.sidebar.selectbox("Select series", labels)   # selectbox: fast + searchable with thousands of series
+    _hit = np.flatnonzero(((lst["connection"].astype(str) == _dc) & (lst["target"].astype(str) == _dt)).to_numpy())
+    sel = scols[2].selectbox("Series", labels, index=int(_hit[0]) if len(_hit) else 0)   # default series
     row = lst.iloc[labels.index(sel)]
-    st.subheader(f"{row['connection']}  ·  {row['target']}")
+
+    # when a router is selected, list its flows (+ saved anomaly counts) in a table
+    if sel_router != "All":
+        rtab = add_vendor_col(lst[["connection", "target", "oui"]].copy())
+        if not summ.empty:
+            rtab = rtab.merge(summ, on=["connection", "target"], how="left")
+        rtab = rtab.loc[:, ~rtab.columns.duplicated()]
+        ccols = [c for c in rtab.columns if c.startswith("anom_")]
+        keep = ["connection", "target", "oui", "vendor"] + [c for c in ["n_bins", "n_windows", "n_eval"]
+                                                            if c in rtab.columns] + ccols
+        rren = {c: ("consensus" if c == "anom_consensus" else c.replace("anom_", "")) for c in ccols}
+        rtab = rtab[keep].rename(columns=rren)
+        rtab = rtab.loc[:, ~rtab.columns.duplicated()]
+        with st.expander(f"Flows on router `{sel_router}` ({len(lst)}) — saved per-method anomaly counts"):
+            st.dataframe(rtab, use_container_width=True, height=240)
+
+    st.subheader(f"{row['connection']}  ·  {row['target']}" + (f"  ·  {oui_label(row['oui'])}" if row["oui"] else ""))
     sliding_render_series(row["path"], sel_flag,
                           f"{row['connection']} · {row['target']} · highlight: {sel_flag}",
                           key_prefix="single_", allow_windows=True, live=live, cons=cons, live_th=live_th)
@@ -1908,18 +2746,105 @@ def page_sliding():
 # Dispatch
 # ============================================================================
 st.sidebar.title("Anomaly dashboards")
+# build + runtime versions: if you don't see THIS date, the running app is still on old code (wrong
+# path / wrong env / browser cache). The zoom toolbar needs Streamlit >= 1.36 for chart `config`.
+try:
+    import plotly as _pl
+    _plv = _pl.__version__
+except Exception:
+    _plv = "?"
+st.sidebar.caption(f"build {BUILD_TAG} · streamlit {st.__version__} · plotly {_plv}")
+if tuple(int(x) for x in (st.__version__.split(".") + ["0", "0"])[:2]) < (1, 36):
+    st.sidebar.warning("Your Streamlit is older than 1.36 — the chart zoom toolbar can't be configured. "
+                       "Run the app from the uv venv (newer Streamlit), not the base conda env.")
+# ---- experiments, grouped by the QUESTION each one answers (family -> method) ----
+FAMILIES = {
+    "① Connections (flows)": {
+        "q": "Is one connection unusual? Compare it with normal connections.",
+        "methods": {
+            "KL — distribution distance": (page_kl, "How different its traffic is from the normal baseline."),
+            "KDE — density": (page_kde, "How far it sits from the crowd of normal connections."),
+            "KL per device maker (OUI)": (page_kl_split, "KL computed separately for each device maker and data split."),
+        }},
+    "② Device-maker traffic (windows)": {
+        "q": "Did one device maker's traffic on a router change at some moment?",
+        "methods": {
+            "Windows · KDE / KL": (page_oui_router, "Time windows flagged by an odd-moment (KDE) and/or a "
+                                                    "lasting-change (KL) detector; KDE ∩ KL by default."),
+        }},
+    "③ Forecasting (time series)": {
+        "q": "Did the traffic do something a forecast did not expect?",
+        "methods": {
+            "Sliding-window forecast": (page_sliding, "Predict each bin from its past; flag bins far from the "
+                                                      "prediction."),
+        }},
+}
+# pages that compare several flows side by side — the only ones where 'Overlay flows' means anything
+FLOW_COMPARE_PAGES = {page_kl, page_kde, page_kl_split}
+
+
+def _nav_radio(label, options, captions, key):
+    try:
+        return st.sidebar.radio(label, options, captions=captions, key=key)
+    except TypeError:                       # Streamlit without radio captions
+        return st.sidebar.radio(label, options, key=key)
+
+
+family = _nav_radio("What do you want to look at?", list(FAMILIES), [f["q"] for f in FAMILIES.values()],
+                    key="nav_family")
+_methods = FAMILIES[family]["methods"]
+if len(_methods) > 1:
+    method = _nav_radio("Method", list(_methods), [d for _, d in _methods.values()],
+                        key="nav_method_" + re.sub(r"\W+", "_", family))
+else:
+    method = next(iter(_methods))
+    st.sidebar.caption(f"Method: **{method}** — {_methods[method][1]}")
+page_fn = _methods[method][0]
+
 with st.sidebar.expander("ℹ️ About this dashboard", expanded=False):
     st.markdown(
-        "This app looks for **unusual network traffic** on home routers. Each page is one detection "
-        "**experiment** — a different way of deciding what counts as unusual. Pick one below; each page has its "
-        "own *How to read this page* panel at the top.\n\n"
-        "- **OUI × Router — windows** — scans each router × device-maker series window by window (KDE = odd moments, "
-        "KL = lasting changes).\n"
-        "- **KL anomaly — flows** — whole connections most different from normal (distribution distance).\n"
-        "- **KL OUI anomaly — flows** — the per-device-maker KL view, split by group.\n"
-        "- **KDE anomaly — flows** — whole connections that sit far from the crowd (density).\n"
-        "- **Forecast — sliding window** — predicts each bin from its history and flags what the model did not expect.\n\n"
-        "Everywhere: **red = flagged / anomalous**, **blue = normal / actual**, **orange = the model's forecast**.")
+        "This app looks for **unusual network traffic** on home routers. The pages are grouped by the "
+        "**question** they answer; each page has its own *How to read this page* panel at the top.\n\n"
+        "**① Connections (flows)** — one connection at a time. Three detectors, three identical pages: table of "
+        "possible anomalies → pick one → compare it with its closest normal flows → see where its score sits in "
+        "the distribution.\n"
+        "- *KL* — how different its traffic distribution is from the normal baseline.\n"
+        "- *KDE* — how far it sits from the crowd (density).\n"
+        "- *KL per device maker* — KL computed separately for each device maker and split.\n\n"
+        "**② Device-maker traffic (windows)** — one router × device maker × direction series, cut into time "
+        "windows; shows the windows flagged by KDE (odd moment), KL (lasting change) or both (default).\n\n"
+        "**③ Forecasting** — a model predicts each bin from its past (*context*) over the next bins (*horizon*); "
+        "bins far from the prediction are flagged.\n\n"
+        "**Device maker** = the OUI (first 3 bytes of a MAC address), shown with its **vendor name** "
+        + ("from the IEEE registry (netaddr)" if _HAVE_NETADDR else
+           "— *install `netaddr` (`uv pip install netaddr`) to get vendor names from the IEEE registry*")
+        + (f" + your overrides in `{OUI_VENDOR_CSV}`" if os.path.exists(OUI_VENDOR_CSV) else "")
+        + ". *randomized MAC* = a privacy MAC with no vendor.\n\n"
+        "Colours everywhere: **red = possible anomaly**, **blue = normal / actual**; in forecast windows "
+        "**grey = context**, **amber = horizon**.")
+if not _HAVE_NETADDR:
+    st.sidebar.caption("ℹ️ Vendor names need `netaddr` — `uv pip install netaddr` (offline IEEE registry).")
+
+# ---- global chart controls (apply to every chart) ----
+st.sidebar.header("Chart controls")
+st.sidebar.checkbox("Zoom bar on every chart", value=True, key="_zoomall",
+                    help="On (default): every chart shows the 'Zoom · slider · Fit · 100%' bar and can be "
+                         "scrolled. Off: the forecast/time charts use the faster native in-place charts "
+                         "(recommended if the forecast page feels laggy while dragging sliders).")
+st.sidebar.checkbox("Normalize X axis (0–1)", value=False, key="_normx",
+                    help="Rescale every chart's X axis to 0–1 (time/position) so series of different "
+                         "length line up for shape comparison. Off = real time / values.")
+st.sidebar.checkbox("Normalize Y axis (0–1)", value=False, key="_normy",
+                    help="Rescale every chart's Y axis to 0–1 so you compare SHAPE regardless of magnitude. "
+                         "Off = real values.")
+if page_fn in FLOW_COMPARE_PAGES:     # overlay only makes sense when comparing several flows
+    st.sidebar.checkbox("Overlay flows (compare on one plot)", value=False, key="_overlay",
+                        help="Draw the flows on the SAME axes (one plot per channel) with a legend, instead "
+                             "of side-by-side — read the differences directly.")
+# scroll behaviour: Off = wheel scrolls the page; On = wheel zooms the plot under the cursor.
+st.sidebar.checkbox("Zoom with mouse wheel", value=False, key="_scrollzoom",
+                    help="Off (default): the wheel scrolls the page; zoom with the bar/toolbar or by dragging a "
+                         "box. On: the wheel zooms the plot under the cursor.")
 
 # (3) preload the flow parquets once (cached), so the first flow page doesn't wait for the big read.
 #     After the cache is warm this is instant; the spinner shows only on the first cold start.
@@ -1929,17 +2854,11 @@ if _preload:
     with st.spinner("Preloading flow data… (first start only)"):
         for _pq in _preload:
             try:
-                load_flow_parquet(_pq)
+                load_flow_parquet(_pq)      # shared in-memory table (instant on every later rerun)
+                flow_row_index(_pq)         # conn_id -> rows, so picking a flow is a slice lookup
+                flow_meta_map(_pq)          # conn_id -> protocol/ports/OUI (flow tables, forecast vendors)
             except Exception:
                 pass
 
-EXPERIMENTS = {
-    "OUI × Router — windows": page_oui_router,
-    "KL anomaly — flows": page_kl,
-    "KL OUI anomaly — flows": page_kl_split,
-    "KDE anomaly — flows": page_kde,
-    "Forecast — sliding window": page_sliding,
-}
-choice = st.sidebar.radio("Experiment", list(EXPERIMENTS.keys()), index=0)
 st.sidebar.divider()
-EXPERIMENTS[choice]()
+page_fn()

@@ -145,12 +145,12 @@ HZ_EDGE = "rgba(255,162,58,0.9)" if theme_name == "dark" else "rgba(255,127,14,0
 MODEBAR = dict(orientation="h", bgcolor="rgba(0,0,0,0)",
                color=TH["fg"], activecolor=TH["kl"])
 PLOT_CFG = {"displaylogo": False, "displayModeBar": True}
-BUILD_TAG = "2026-12-02e"   # bump each delivery so you can confirm the running app is the new code
+BUILD_TAG = "2026-12-02f"   # bump each delivery so you can confirm the running app is the new code
 # What each page shows when it opens (conn_id prefix; falls back to the first item if not in the run).
 DEFAULT_PICK = {
     "kl": "d62e8cdf9a60_61923_179103731",
     "kde": "cc8f82e759c1_243_17916855726",
-    "kloui": "cc8f82e759c1_243_17916855726",
+    "kloui": "66a6571d7f32_77479_179121413",
 }
 DEFAULT_FORECAST_SERIES = ("d62e8cdf9a60_147062_1791180733422", "packet_count")   # (connection, target)
 DEFAULT_N_NORMALS = 10
@@ -1554,9 +1554,12 @@ def flow_compare_section(*, adf, all_df, score_col, score_label, group_label, no
         n_av = len(avail)
         if n_av > 1:
             kk = key + "k"
-            if kk not in st.session_state:
+            # every newly selected flow starts at DEFAULT_N_NORMALS (10); moving the slider only affects
+            # the flow currently shown
+            if kk not in st.session_state or st.session_state.get(key + "k_flow") != a_cid:
                 st.session_state[kk] = min(DEFAULT_N_NORMALS, n_av)
-            elif st.session_state[kk] > n_av:          # the new flow has fewer normals than the last one
+                st.session_state[key + "k_flow"] = a_cid
+            elif st.session_state[kk] > n_av:
                 st.session_state[kk] = n_av
             k = st.slider("How many normal flows to compare against", 1, n_av, key=kk,
                           help=f"{n_av} normal flows are available for this flow ({normals_note}). No other cap.")
@@ -2824,6 +2827,17 @@ with st.sidebar.expander("ℹ️ About this dashboard", expanded=False):
         "**grey = context**, **amber = horizon**.")
 if not _HAVE_NETADDR:
     st.sidebar.caption("ℹ️ Vendor names need `netaddr` — `uv pip install netaddr` (offline IEEE registry).")
+
+doc_path = os.path.join(PROJECT_ROOT, "dashboard_documentation.pdf")
+if os.path.exists(doc_path):
+    with open(doc_path, "rb") as f:
+        st.sidebar.download_button(
+            label="📄 Download Documentation (PDF)",
+            data=f,
+            file_name="dashboard_documentation.pdf",
+            mime="application/pdf",
+            help="Download the documentation to upload to an LLM for questions on how to use this dashboard."
+        )
 
 # ---- global chart controls (apply to every chart) ----
 st.sidebar.header("Chart controls")

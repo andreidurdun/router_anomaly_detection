@@ -64,7 +64,7 @@ st.markdown(
     "</style>", unsafe_allow_html=True)
 
 # ----------------------------------------------------------------------------
-# Project paths (all overridable in the sidebar)
+# Project paths (fixed on the server; never shown or editable in the app — override with $ANOMALY_ROOT)
 # ----------------------------------------------------------------------------
 PROJECT_ROOT = os.environ.get("ANOMALY_ROOT", "/mnt/anomaly_detection")  # override on deploy, no code edit
 DATA_DIR = os.path.join(PROJECT_ROOT, "data", "parquet")   # holds the parquet files below
@@ -145,7 +145,7 @@ HZ_EDGE = "rgba(255,162,58,0.9)" if theme_name == "dark" else "rgba(255,127,14,0
 MODEBAR = dict(orientation="h", bgcolor="rgba(0,0,0,0)",
                color=TH["fg"], activecolor=TH["kl"])
 PLOT_CFG = {"displaylogo": False, "displayModeBar": True}
-BUILD_TAG = "2026-12-02f"   # bump each delivery so you can confirm the running app is the new code
+BUILD_TAG = "2026-12-03e"   # bump each delivery so you can confirm the running app is the new code
 # What each page shows when it opens (conn_id prefix; falls back to the first item if not in the run).
 DEFAULT_PICK = {
     "kl": "d62e8cdf9a60_61923_179103731",
@@ -154,6 +154,25 @@ DEFAULT_PICK = {
 }
 DEFAULT_FORECAST_SERIES = ("d62e8cdf9a60_147062_1791180733422", "packet_count")   # (connection, target)
 DEFAULT_N_NORMALS = 10
+# Saved analyses ("runs") are picked by NAME only — no server paths are shown or editable in the app.
+# Every run gets a readable name AUTOMATICALLY (data granularity · flows · run number · date, see run_label);
+# RUN_LABELS only overrides it. Each page opens on DEFAULT_RUN if set, else on the run that contains the
+# page's DEFAULT_PICK flow, else on the newest run.
+RUN_LABELS = {
+    "1min_new_data_reg-packet_count_pca16_af5_seed0_run2": "1-minute data",
+    "5min_new_data_reg-packet_count_pca16_af5_seed0_run3": "5-minute data",
+}
+# Per-run defaults, matched by what the run IS (data granularity + minimum flow duration in minutes), so
+# they keep working whatever the run folder is called. The FIRST rule of a page is also the run it opens on.
+RUN_DEFAULTS = {
+    "kl": [
+        ("5-minute", 10, "22101113e3ce_40412_179091940"),   # 5-min data, flows ≥ 10 min (b2): SSDP — opens first
+        ("5-minute", 60, "01f4384397ff_925802_17918775"),   # 5-min data, flows ≥ 1 h  (b12): DNS
+    ],
+}
+DEFAULT_RUN = {
+    # "kl": "<run folder name>", "kde": "...", "kloui": "...", "windows": "...",
+}
 
 
 def _cfg(scroll=None):
@@ -489,28 +508,160 @@ def list_runs(runs_dir, skip=("_filter_cache",)):
                    if os.path.isdir(os.path.join(runs_dir, d)) and d not in skip], reverse=True)
 
 
-def pick_parquet(label, data_dir, preferred_path, patterns=None):
-    """Sidebar picker for a data parquet. Lists the real .parquet files in `data_dir` as a
-    dropdown (so the right file is chosen, not typed), preselecting `preferred_path`'s basename.
-    `patterns` (e.g. ["oui_*.parquet"]) limits the dropdown to the files relevant for this page;
-    the preferred file is always kept, and if a filter would hide everything it falls back to
-    showing all parquets. If the folder has none, falls back to a free-text path. Returns an
-    absolute path."""
-    pref = os.path.basename(preferred_path)
-    files = []
-    if os.path.isdir(data_dir):
-        found = set()
-        for p in (patterns or ["*.parquet"]):
-            found.update(os.path.basename(f) for f in glob.glob(os.path.join(data_dir, p)))
-        if os.path.exists(os.path.join(data_dir, pref)):   # never hide the default file
-            found.add(pref)
-        if patterns and not found:                         # filter matched nothing → show all
-            found = {os.path.basename(f) for f in glob.glob(os.path.join(data_dir, "*.parquet"))}
-        files = sorted(found)
-    if files:
-        idx = files.index(pref) if pref in files else 0
-        return os.path.join(data_dir, st.sidebar.selectbox(label, files, index=idx))
-    return st.sidebar.text_input(label + " (full path)", preferred_path)
+def resolve_parquet(data_dir, preferred_path, patterns=None):
+    """The data parquet a page uses, chosen automatically (no sidebar widget, no paths shown): the
+    run's own file if it exists, else the first file in the data folder matching `patterns`."""
+    if preferred_path and os.path.exists(preferred_path):
+        return preferred_path
+    for pat in (patterns or ["*.parquet"]):
+        hits = sorted(glob.glob(os.path.join(data_dir, pat)))
+        if hits:
+            return hits[0]
+    return preferred_path
+
+
+def _granularity(*texts):
+    """'1min' / '60s' / 'new_data_aggregated_5min' / 'gap10_…' -> '1-minute' / '5-minute' / '10-second'."""
+    for t in texts:
+        m = re.search(r"(?<![0-9])(\d+)\s*(min|m|s|sec)(?![a-z])", str(t).lower())
+        if not m:
+            continue
+        n, u = int(m.group(1)), m.group(2)
+        secs = n * 60 if u in ("min", "m") else n
+        return f"{secs // 60}-minute" if secs % 60 == 0 else f"{secs}-second"
+    return ""
+
+
+@st.cache_data(show_spinner=False)
+def run_props(run_dir):
+    """(granularity, minimum flow duration in minutes, cfg, summary text) of a saved run, from its
+    run_config.json / summary.txt: e.g. ('5-minute', 10.0, …) for a 5-min run with --min-bins 2."""
+    name = os.path.basename(run_dir.rstrip("/"))
+    cfg = read_config(run_dir)
+    summ = ""
+    try:
+        with open(os.path.join(run_dir, "summary.txt"), errors="replace") as fh:
+            summ = fh.read(4000)
+    except OSError:
+        pass
+    m_feat = re.search(r"^features:\s*(\S+)", summ, re.M)
+    feat = os.path.basename(str(cfg.get("features_file") or cfg.get("csv") or (m_feat.group(1) if m_feat else "")))
+    # the DATA file's granularity first (it is the truth), then the run's --bin, then the run name
+    gran = _granularity(feat, cfg.get("bin", ""), name)
+    # minimum flow duration: --min-minutes, else --min-bins (cfg or the '_b<N>_' in the name) x bin
+    gmin = (int(gran.split("-")[0]) / (1 if gran.endswith("minute") else 60)) if gran else None
+    mins = 0.0
+    try:
+        mins = float(cfg.get("min_minutes") or 0)
+    except (TypeError, ValueError):
+        pass
+    if not mins and gmin:
+        mb = cfg.get("min_bins")
+        if mb is None:
+            mm = re.search(r"_b(\d+)_", name)
+            mb = mm.group(1) if mm else None
+        try:
+            mins = float(mb) * gmin if mb is not None else 0.0
+        except (TypeError, ValueError):
+            mins = 0.0
+    return gran, mins, cfg, summ
+
+
+@st.cache_data(show_spinner=False)
+def run_label(run_dir):
+    """Readable name of a saved run, from what the run itself records:
+    '1-minute data · flows ≥ 1 h · 5,396 flows · run 2 · 20 Nov 2026'. RUN_LABELS overrides it."""
+    name = os.path.basename(run_dir.rstrip("/"))
+    if name in RUN_LABELS:
+        return RUN_LABELS[name]
+    gran, mins, cfg, summ = run_props(run_dir)
+    parts = [f"{gran} data"] if gran else []
+    if mins:
+        parts.append("flows ≥ " + (f"{mins / 60:g} h" if mins >= 60 else f"{mins:g} min"))
+    n_fl = cfg.get("n_flows")
+    if not n_fl and cfg.get("n_A") is not None and cfg.get("n_B") is not None:
+        n_fl = int(cfg["n_A"]) + int(cfg["n_B"])
+    if not n_fl:
+        mk = re.search(r"kept flows:\s*(\d+)", summ)
+        n_fl = int(mk.group(1)) if mk else None
+    if n_fl:
+        parts.append(f"{int(n_fl):,} flows")
+    elif glob.glob(os.path.join(run_dir, "split*", "scores_all.csv")):     # KL-OUI runs have no run_config
+        try:
+            d = split_load_scores(run_dir)
+            parts.append(f"{len(d):,} flows · {d['split'].nunique()} splits")
+        except Exception:
+            pass
+    m = re.search(r"run(\d+)$", name)
+    if m:
+        parts.append(f"run {m.group(1)}")
+    try:
+        parts.append(pd.Timestamp(os.path.getmtime(run_dir), unit="s").strftime("%d %b %Y"))
+    except Exception:
+        pass
+    return " · ".join(parts) or name
+
+
+def run_rule_default(run_dir, page_key):
+    """Default flow for this run from RUN_DEFAULTS (or None)."""
+    rules = RUN_DEFAULTS.get(page_key) or []
+    if not rules:
+        return None
+    gran, mins, _, _ = run_props(run_dir)
+    for g, m, flow in rules:
+        if gran == g and mins and abs(mins - m) < 1e-6:
+            return flow
+    return None
+
+
+def _run_has_flow(run_dir, page_key, prefix):
+    """Does this run list the page's default flow among its possible anomalies?"""
+    try:
+        if page_key == "kloui":
+            d = split_load_scores(run_dir)
+            if d.empty or "cid" not in d.columns:
+                return False
+            ids = d.loc[map_unique(d["sig_anomaly"], lambda v: str(v).strip().lower() in ("true", "1", "1.0"))
+                        .astype(bool), "cid"]
+        else:
+            d = read_csv_cached(os.path.join(run_dir, "anomalous_flows.csv"))
+            col = next((c for c in ("conn_id", "cid") if c in d.columns), None)
+            if col is None:
+                return False
+            ids = d[col]
+        return bool(ids.astype(str).str.startswith(prefix).any())
+    except Exception:
+        return False
+
+
+def pick_run(runs_dir, page_key):
+    """The saved analysis a page shows. One run -> used silently; several -> a 'Saved analysis' dropdown
+    with readable names (no paths). Returns the run folder, or None."""
+    runs = list_runs(runs_dir)
+    if not runs:
+        return None
+    if len(runs) == 1:
+        return os.path.join(runs_dir, runs[0])
+    d = DEFAULT_RUN.get(page_key)
+    if d not in runs and RUN_DEFAULTS.get(page_key):
+        # open on the run matching the page's FIRST rule (newest such run if several)
+        d = next((r for r in runs if run_rule_default(os.path.join(runs_dir, r), page_key) ==
+                  RUN_DEFAULTS[page_key][0][2]), None)
+    if d not in runs and DEFAULT_PICK.get(page_key):
+        d = next((r for r in runs if _run_has_flow(os.path.join(runs_dir, r), page_key, DEFAULT_PICK[page_key])),
+                 None)
+    labels = {r: run_label(os.path.join(runs_dir, r)) for r in runs}
+    dup = {v for v in labels.values() if list(labels.values()).count(v) > 1}
+    labels = {r: (f"{v} · {r[:24]}" if v in dup else v) for r, v in labels.items()}   # keep names distinct
+    st.sidebar.header("Analysis")
+    name = st.sidebar.selectbox(
+        "Saved analysis", runs, index=runs.index(d) if d in runs else 0,
+        format_func=lambda r: labels[r], key=f"run_{page_key}",
+        help="Which saved run of this method the page shows (runs differ in data granularity or settings).")
+    return os.path.join(runs_dir, name)
+
+
+NO_RUN_MSG = "No saved analysis is available for this page yet."
 
 
 # ----------------------------------------------------------------------------
@@ -738,7 +889,12 @@ def _flow_frames(df, idx, cids, channels, bin_freq):
         a, b = idx[cid]
         gg = df.iloc[a:b]          # already sorted by datetime within the flow
         gg = gg.drop_duplicates("datetime", keep="first").set_index("datetime")
-        full = pd.date_range(gg.index.min(), gg.index.max(), freq=bin_freq)
+        # time step taken from the DATA (smallest gap between rows), not from a config value that may
+        # not match the file: a wrong grid would drop real points or insert fake zeros
+        dif = np.diff(gg.index.values).astype("timedelta64[s]").astype(np.int64)
+        dif = dif[dif > 0]
+        step = pd.Timedelta(seconds=int(dif.min())) if dif.size else pd.Timedelta(bin_freq)
+        full = pd.date_range(gg.index.min(), gg.index.max(), freq=step)
         for ch in channels:
             if ch == "mean_iat" and ch not in gg.columns and "total_mean_iat" in gg.columns:
                 gg["mean_iat"] = gg["total_mean_iat"]
@@ -1116,22 +1272,17 @@ def page_oui_router():
                "**KDE only** / **KL only** in the plot legend to show them too.")
     page_help("oui_router")
     color_legend("windows")
-    st.sidebar.header("Data")
-    runs_dir = st.sidebar.text_input("Runs dir (results/oui_router)", DEF_OUI_RUNS)
-    data_dir = st.sidebar.text_input("Data folder", DATA_DIR)
-    windows_path = pick_parquet("Windows parquet", data_dir, DEF_WINDOWS_PARQUET, patterns=["oui_*.parquet"])
-    st.sidebar.caption("Per-window bin is read from each window's start/end — no bin assumption.")
-    runs = list_runs(runs_dir)
-    if not runs:
-        st.warning(f"No run folders under `{runs_dir}`."); return
-    run = os.path.join(runs_dir, st.sidebar.selectbox("Select run", runs))
+    windows_path = resolve_parquet(DATA_DIR, DEF_WINDOWS_PARQUET, patterns=["oui_*.parquet"])
+    run = pick_run(DEF_OUI_RUNS, "windows")
+    if run is None:
+        st.warning(NO_RUN_MSG); return
     scores = win_load_scores(run)
     if scores.empty:
         st.warning("No window_scores.csv in this run."); return
     summary = win_load_summary(run)
     channels = win_list_channels(windows_path)
     if not os.path.exists(windows_path):
-        st.warning(f"Windows parquet not found: `{windows_path}` — scores load, signal can't be drawn.")
+        st.warning("The traffic signal for this analysis isn't available, so only the scores can be shown.")
 
     kde_all, kl_all = win_flags(scores)
     c = st.columns(5)
@@ -1200,7 +1351,7 @@ def page_oui_router():
     rec = frames.get(sel_sid)
     if rec is None:
         st.info("No window signal for this series in the parquet, so there's nothing to plot. "
-                "Pick another series, or check the Windows parquet in the sidebar.")
+                "Pick another series.")
         return
 
     if show_fullres:
@@ -1516,8 +1667,7 @@ def flow_compare_section(*, adf, all_df, score_col, score_label, group_label, no
     st.markdown("### Compare a possible anomaly with its closest normal flows")
     flow_features_help()
     if not os.path.exists(flow_parquet):
-        st.info(f"Set **Flow data parquet** in the sidebar to the file this run used "
-                f"(`{flow_parquet}` not found) to draw the comparison.")
+        st.info("The flow data this analysis used isn't available, so the comparison can't be drawn.")
         return
 
     @fragment      # pickers re-render only THIS block, not the whole page
@@ -1543,7 +1693,8 @@ def flow_compare_section(*, adf, all_df, score_col, score_label, group_label, no
         if default_id:
             hit = np.flatnonzero(a["conn_id"].str.startswith(default_id).to_numpy())
             d_idx = int(hit[0]) if len(hit) else 0
-        sel = st.selectbox("Pick a possible anomaly to investigate", labs, index=d_idx, key=key + "pick")
+        sel = st.selectbox("Pick a possible anomaly to investigate", labs, index=d_idx,
+                           key=f"{key}pick_{default_id or ''}")   # each run opens on its own default flow
         st.caption(f"{len(labs):,} possible anomalies match the filters (type in the box to search by id, "
                    f"vendor, protocol or port).")
         row = a.iloc[labs.index(sel)]
@@ -1659,12 +1810,9 @@ def page_flow_experiment(title, subtitle, default_runs, runs_label, score_col, s
     st.caption(subtitle)
     page_help("kl_flows" if nearest_kind == "kl" else "kde_flows")
     color_legend("flows")
-    st.sidebar.header("Data")
-    runs_dir = st.sidebar.text_input(runs_label, default_runs)
-    runs = list_runs(runs_dir)
-    if not runs:
-        st.warning(f"No run folders under `{runs_dir}`."); return
-    run = os.path.join(runs_dir, st.sidebar.selectbox("Select run", runs))
+    run = pick_run(default_runs, nearest_kind)
+    if run is None:
+        st.warning(NO_RUN_MSG); return
 
     sc = flow_load_scores(run)
     if sc.empty:
@@ -1674,12 +1822,7 @@ def page_flow_experiment(title, subtitle, default_runs, runs_label, score_col, s
     del sc
     cfg = read_config(run)
     bin_freq = str(cfg.get("bin", "1min"))
-    data_dir = st.sidebar.text_input("Data folder", DATA_DIR)
-    flow_parquet = pick_parquet("Flow data parquet", data_dir, resolve_flow_parquet(cfg),
-                                patterns=["new_data_aggregated_*.parquet"])
-    src = "run_config.json (features_file)" if (cfg.get("features_file") or cfg.get("csv")) \
-        else f"run_config.json (bin = {bin_freq})"
-    st.sidebar.caption(f"Bin taken from {src}. The signal file must share that bin.")
+    flow_parquet = resolve_parquet(DATA_DIR, resolve_flow_parquet(cfg), patterns=["new_data_aggregated_*.parquet"])
 
     all_df, adf = flow_page_data(run, flow_parquet, score_col, score_label)
     if all_df is None:
@@ -1714,7 +1857,7 @@ def page_flow_experiment(title, subtitle, default_runs, runs_label, score_col, s
                       else "nearest reference flows of its region, saved by the run"),
         dist_scopes=scopes, flow_parquet=flow_parquet, bin_freq=bin_freq,
         all_ch=config_channels(cfg, ("packet_count",)), key=f"{nearest_kind}_",
-        default_id=DEFAULT_PICK.get(nearest_kind),
+        default_id=run_rule_default(run, nearest_kind) or DEFAULT_PICK.get(nearest_kind),
         dist_help=("**all flows in this run** — every scored flow.  \n"
                    "**same device maker (OUI)** — only flows of the same device maker as the selected flow."))
 
@@ -1794,16 +1937,10 @@ def page_kl_split():
                "same device maker.")
     page_help("kl_split")
     color_legend("flows")
-    st.sidebar.header("Data")
-    runs_dir = st.sidebar.text_input("Runs dir (results/anomaly_kl_oui)", DEF_SPLIT_RUNS)
-    runs = list_runs(runs_dir)
-    if not runs:
-        st.warning(f"No run folders under `{runs_dir}`."); return
-    run = os.path.join(runs_dir, st.sidebar.selectbox("Select run", runs))
-    data_dir = st.sidebar.text_input("Data folder", DATA_DIR)
-    flow_parquet = pick_parquet("Flow data parquet", data_dir, DEF_FLOW_PARQUET,
-                                patterns=["new_data_aggregated_*.parquet"])
-    st.sidebar.caption("Bin: 1 min (the KL-OUI runs use the 60 s aggregated flow file).")
+    run = pick_run(DEF_SPLIT_RUNS, "kloui")
+    if run is None:
+        st.warning(NO_RUN_MSG); return
+    flow_parquet = resolve_parquet(DATA_DIR, DEF_FLOW_PARQUET, patterns=["new_data_aggregated_*.parquet"])
 
     scores = split_load_scores(run)
     if scores.empty:
@@ -2482,11 +2619,10 @@ def page_sliding():
                "A point far from the forecast / outside its interval is flagged.")
     page_help("sliding")
     color_legend("forecast")
-    st.sidebar.header("Data")
-    runs_dir = st.sidebar.text_input("Runs dir (results/sliding)", DEF_SLIDING_RUNS)
+    runs_dir = DEF_SLIDING_RUNS
     reps = sliding_reps(runs_dir)
     if not reps:
-        st.warning(f"No results under `{runs_dir}`."); return
+        st.warning(NO_RUN_MSG); return
 
     # filter representations by windowing type (causal = sliding; chunks/full = the no-sliding experiments)
     rep_info = {tag: sliding_rep_info(d) for tag, d in reps}
@@ -2821,23 +2957,27 @@ with st.sidebar.expander("ℹ️ About this dashboard", expanded=False):
         "**Device maker** = the OUI (first 3 bytes of a MAC address), shown with its **vendor name** "
         + ("from the IEEE registry (netaddr)" if _HAVE_NETADDR else
            "— *install `netaddr` (`uv pip install netaddr`) to get vendor names from the IEEE registry*")
-        + (f" + your overrides in `{OUI_VENDOR_CSV}`" if os.path.exists(OUI_VENDOR_CSV) else "")
+        + (" + a local overrides list" if os.path.exists(OUI_VENDOR_CSV) else "")
         + ". *randomized MAC* = a privacy MAC with no vendor.\n\n"
         "Colours everywhere: **red = possible anomaly**, **blue = normal / actual**; in forecast windows "
         "**grey = context**, **amber = horizon**.")
+# ---- user documentation (PDF next to this script; the button hides itself if the file is missing) ----
+DOC_PDF = os.path.join(os.path.dirname(os.path.abspath(__file__)), "dashboard_documentation.pdf")
+
+
+@st.cache_resource(show_spinner=False)
+def _doc_bytes(path, mtime):
+    with open(path, "rb") as fh:
+        return fh.read()
+
+
+if os.path.exists(DOC_PDF):
+    st.sidebar.download_button("📄 Download documentation", data=_doc_bytes(DOC_PDF, os.path.getmtime(DOC_PDF)),
+                               file_name="dashboard_documentation.pdf", mime="application/pdf",
+                               use_container_width=True,
+                               help="The user guide: every page, control, colour and default of this app (PDF).")
 if not _HAVE_NETADDR:
     st.sidebar.caption("ℹ️ Vendor names need `netaddr` — `uv pip install netaddr` (offline IEEE registry).")
-
-doc_path = os.path.join(PROJECT_ROOT, "dashboard_documentation.pdf")
-if os.path.exists(doc_path):
-    with open(doc_path, "rb") as f:
-        st.sidebar.download_button(
-            label="📄 Download Documentation (PDF)",
-            data=f,
-            file_name="dashboard_documentation.pdf",
-            mime="application/pdf",
-            help="Download the documentation to upload to an LLM for questions on how to use this dashboard."
-        )
 
 # ---- global chart controls (apply to every chart) ----
 st.sidebar.header("Chart controls")

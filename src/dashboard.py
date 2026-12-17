@@ -145,7 +145,7 @@ HZ_EDGE = "rgba(255,162,58,0.9)" if theme_name == "dark" else "rgba(255,127,14,0
 MODEBAR = dict(orientation="h", bgcolor="rgba(0,0,0,0)",
                color=TH["fg"], activecolor=TH["kl"])
 PLOT_CFG = {"displaylogo": False, "displayModeBar": True}
-BUILD_TAG = "2026-12-03e"   # bump each delivery so you can confirm the running app is the new code
+BUILD_TAG = "2026-12-17a"   # bump each delivery so you can confirm the running app is the new code
 # What each page shows when it opens (conn_id prefix; falls back to the first item if not in the run).
 DEFAULT_PICK = {
     "kl": "d62e8cdf9a60_61923_179103731",
@@ -502,10 +502,18 @@ def map_unique(series, fn):
 
 
 def list_runs(runs_dir, skip=("_filter_cache",)):
+    """Saved runs of a method, NEWEST FIRST (by folder time), so a run the pipeline just made comes first."""
     if not os.path.isdir(runs_dir):
         return []
-    return sorted([d for d in os.listdir(runs_dir)
-                   if os.path.isdir(os.path.join(runs_dir, d)) and d not in skip], reverse=True)
+    runs = [d for d in os.listdir(runs_dir)
+            if os.path.isdir(os.path.join(runs_dir, d)) and d not in skip and not d.startswith(".")]
+
+    def _t(d):
+        try:
+            return os.path.getmtime(os.path.join(runs_dir, d))
+        except OSError:
+            return 0.0
+    return sorted(runs, key=lambda d: (_t(d), d), reverse=True)
 
 
 def resolve_parquet(data_dir, preferred_path, patterns=None):
@@ -1016,7 +1024,10 @@ WIN_STYLE = {   # line, band fill, frame
     "kde": ("#a970ff", "rgba(169,112,255,0.16)", "#a970ff"),
     "kl": ("#ff9f1c", "rgba(255,159,28,0.16)", "#ff9f1c"),
 }
-WIN_NAME = {"both": "KDE ∩ KL (both)", "kde": "KDE only", "kl": "KL only"}
+WIN_NAME = {"both": "KDE ∩ KL (both)", "kde": "KDE only", "kl": "KL only"}      # who flagged ONE window
+# legend of the full-resolution plot: each detector's entry shows ALL its windows (incl. the ones the
+# other detector also flagged), so turning KDE or KL on never hides the intersection
+WIN_LEGEND = {"both": "KDE ∩ KL (both)", "kde": "KDE (all its windows)", "kl": "KL (all its windows)"}
 
 
 def win_flags(frame):
@@ -1053,8 +1064,9 @@ def win_series_label(row):
 
 def win_plot_fullres(rec, ss, channels, col_w=1400, row_h=200):
     """Every window end to end. ALL three kinds of flagged windows are in the figure, each kind as ONE legend
-    entry (framed band + coloured line, toggled together): 'KDE ∩ KL (both)' is ON by default, 'KDE only' and
-    'KL only' start OFF (legend-only) — click them in the legend to show them."""
+    entry (framed band + coloured line, toggled together): 'KDE ∩ KL (both)' is ON by default, 'KDE' and 'KL'
+    (ALL windows of that detector, the shared ones too) start OFF — click them in the legend to show them.
+    Red is drawn last, so a window flagged by both stays red whatever else is switched on."""
     C = len(channels)
     step_s = rec.get("step_s") or 1.0
     starts = pd.to_datetime(rec["start"])
@@ -1062,7 +1074,7 @@ def win_plot_fullres(rec, ss, channels, col_w=1400, row_h=200):
     wids = rec["window_id"]
     kde = np.array([bool(sidx["kde_anom"].get(w, False)) if "kde_anom" in sidx else False for w in wids])
     kl = np.array([bool(sidx["kl_anom"].get(w, False)) if "kl_anom" in sidx else False for w in wids])
-    cats = [win_cat(a, b) for a, b in zip(kde, kl)]
+    member = {"kde": kde, "kl": kl, "both": kde & kl}     # KDE / KL = every window that detector flagged
     fig = make_subplots(rows=C, cols=1, shared_xaxes=True, subplot_titles=channels, vertical_spacing=0.07)
     in_legend = set()
 
@@ -1079,7 +1091,7 @@ def win_plot_fullres(rec, ss, channels, col_w=1400, row_h=200):
         lo, hi = lo - pad, hi + pad            # bands span the full (fixed) y-range of this subplot
         # 1) framed bands: one trace per kind (all its windows, separated by None) -> legend toggles them
         for cat in ("kde", "kl", "both"):
-            js = [j for j, c in enumerate(cats) if c == cat and rec[ch][j].size]
+            js = [j for j in range(len(wids)) if member[cat][j] and rec[ch][j].size]
             if not js:
                 continue
             bx, by = [], []
@@ -1100,7 +1112,7 @@ def win_plot_fullres(rec, ss, channels, col_w=1400, row_h=200):
                                  showlegend=False), row=ci + 1, col=1)
         # 3) the flagged windows' own line, coloured by kind (same legend group as its band)
         for cat in ("kde", "kl", "both"):
-            js = [j for j, c in enumerate(cats) if c == cat and rec[ch][j].size]
+            js = [j for j in range(len(wids)) if member[cat][j] and rec[ch][j].size]
             if not js:
                 continue
             lx, ly, ld = [], [], []
@@ -1110,9 +1122,9 @@ def win_plot_fullres(rec, ss, channels, col_w=1400, row_h=200):
                 ld += [j] * rec[ch][j].size + [None]
             lc = WIN_STYLE[cat][0]
             fig.add_trace(go.Scatter(x=lx, y=ly, mode="lines", line=dict(color=lc, width=2.2), customdata=ld,
-                                     name=WIN_NAME[cat], legendgroup=cat, showlegend=cat not in in_legend,
+                                     name=WIN_LEGEND[cat], legendgroup=cat, showlegend=cat not in in_legend,
                                      visible=True if cat == "both" else "legendonly",
-                                     hovertemplate=f"{WIN_NAME[cat]} · win %{{customdata}}<br>"
+                                     hovertemplate=f"{WIN_LEGEND[cat]} · win %{{customdata}}<br>"
                                                    f"%{{x|%m-%d %H:%M}}<br>%{{y:.4g}}<extra></extra>"),
                           row=ci + 1, col=1)
             in_legend.add(cat)
@@ -1126,7 +1138,7 @@ def win_plot_fullres(rec, ss, channels, col_w=1400, row_h=200):
                                   font=dict(size=11), bgcolor="rgba(0,0,0,0)", traceorder="normal",
                                   groupclick="togglegroup"),
                       title=dict(text="Full-resolution series — framed bands = flagged windows "
-                                      "(click KDE only / KL only in the legend to show them)",
+                                      "(click KDE / KL in the legend to show all their windows)",
                                  x=0, xanchor="left", xref="paper",
                                  y=1, yanchor="top", yref="container",
                                  font=dict(size=13, color=TH["fg"])),
@@ -1175,8 +1187,8 @@ HELP = {
         "(a sustained change).\n"
         "- **KDE ∩ KL** — windows both detectors agree on (strongest signal).\n\n"
         "**How to read it.** Every method is included. On the full-resolution plot only **KDE ∩ KL** is switched "
-        "on by default; click **KDE only** / **KL only** in the plot legend to show them. The colour of a framed "
-        "band says who flagged it: **red = both**, **violet = KDE only**, **orange = KL only**. Pick a window in "
+        "on by default; click **KDE** / **KL** in the plot legend to show all the windows of that method (the "
+        "shared ones included). **Red = flagged by both** (always on top), **violet = KDE**, **orange = KL**. Pick a window in "
         "*Inspect a window* to see it up close, and compare each method's score distribution at the bottom."
     ),
     "kl_flows": (
@@ -1224,9 +1236,7 @@ HELP = {
         "- **m5** — **m0 and m2** together (outside the band *and* a big normalized error).\n"
         "- **consensus** — a bin flagged only where **all** chosen methods agree (intersection).\n\n"
         "**Views.** *Whole series* = the full timeline with anomalies marked. *Windows* = zoom into one window: "
-        "**blue** = actual over the **grey context** and the **amber horizon**, **red ○** = anomalies (horizon only).\n\n"
-        "**Live thresholds.** Turn on *Live thresholds* to retune every method in the app and watch all counts update "
-        "instantly — open *What do these thresholds mean?* for each knob."
+        "**blue** = actual over the **grey context** and the **amber horizon**, **red ○** = anomalies (horizon only)."
     ),
 }
 
@@ -1244,8 +1254,8 @@ def color_legend(kind="flows"):
     if kind == "forecast":
         st.caption("🔵 **blue = actual (real series)**  ·  🔴 **red ○ = possible anomaly**")
     elif kind == "windows":
-        st.caption("🟥 **red = KDE ∩ KL** (both detectors) · 🟪 **violet = KDE only** (atypical moment) · "
-                   "🟧 **orange = KL only** (sustained change) · 🔵 blue = the series. On the plot only KDE ∩ KL is "
+        st.caption("🟥 **red = KDE ∩ KL** (both detectors) · 🟪 **violet = KDE** (atypical moment) · "
+                   "🟧 **orange = KL** (sustained change) · 🔵 blue = the series. On the plot only KDE ∩ KL is "
                    "on by default — click the others in the plot legend.")
     else:   # flows
         st.caption("🔴 **red = possible anomaly**  ·  🔵 **blue = normal flow** (reference for comparison)")
@@ -1269,7 +1279,7 @@ def page_oui_router():
     st.caption("Per-series (router × OUI × direction) window anomalies from oui_router_anomaly.py. Two independent "
                "detectors score every window: **KDE** (an isolated / atypical moment) and **KL** (a sustained "
                "change). All methods are included; on the plot only **KDE ∩ KL** is switched on by default — click "
-               "**KDE only** / **KL only** in the plot legend to show them too.")
+               "**KDE** / **KL** in the plot legend to show all their windows too.")
     page_help("oui_router")
     color_legend("windows")
     windows_path = resolve_parquet(DATA_DIR, DEF_WINDOWS_PARQUET, patterns=["oui_*.parquet"])
@@ -1357,8 +1367,8 @@ def page_oui_router():
     if show_fullres:
         st.markdown("#### Full-resolution reconstruction")
         st.caption("Every window end to end at bin resolution. **Framed bands = flagged windows**: red = KDE ∩ KL "
-                   "(on by default), violet = KDE only, orange = KL only — click an entry in the plot legend to "
-                   "show / hide it. Use the zoom bar above the plot to zoom into a time range.")
+                   "(on by default, always on top), violet = all KDE windows, orange = all KL windows — click an "
+                   "entry in the plot legend to show / hide it. Use the zoom bar above the plot to zoom into a time range.")
         ff = win_plot_fullres(rec, ss, show_channels)
         show_scroll(ff, prenorm=True)   # same zoom-bar slider as every other chart
 
@@ -1611,9 +1621,16 @@ def prep_flow_df(df, parquet=None):
     if idc is None:
         return None
     d["conn_id"] = d[idc].astype(str)
-    if "router" not in d.columns:
-        d["router"] = d["conn_id"].str.split("_", n=1).str[0]
-    d["router"] = d["router"].astype(str)
+    # router: the results' own column where filled, else the conn_id prefix (<router>_<id>_<start ms>).
+    # anomaly_kl writes a 'router' column that is empty, so empty / NaN values are filled too.
+    pref = d["conn_id"].str.extract(r"^([0-9a-fA-F]{12})_", expand=False)
+    if "router" in d.columns:
+        r = d["router"].astype("string").str.strip()
+        r = r.where(r.notna() & (r != "") & (r.str.lower() != "nan"))
+        d["router"] = r.fillna(pref)
+    else:
+        d["router"] = pref
+    d["router"] = d["router"].astype(object).where(d["router"].notna(), "(unknown)").astype(str)
     need = [c for c in ("protocol", "src_port", "dst_port") if c not in d.columns]
     if need and parquet and os.path.exists(parquet):
         mm = flow_meta_map(parquet)
@@ -1621,6 +1638,35 @@ def prep_flow_df(df, parquet=None):
         if have:
             d = d.merge(mm[have], left_on="conn_id", right_index=True, how="left")
     return d
+
+
+def _mix(values, top=3):
+    """'a (95%); b (3%); c (2%)' — the same format the run uses for its *_mix / top_* columns."""
+    vc = values.value_counts(normalize=True).head(top)
+    return "; ".join(f"{k} ({v:.0%})" for k, v in vc.items())
+
+
+# region_summary.csv columns not shown in the "What the flagged groups have in common" table
+RSUM_HIDE = ["p_value", "share_of_divergence", "silhouette", "temporal_pattern_mix", "sync_jaccard",
+             "frac_filter_marked"]
+
+
+def fill_top_routers(rsum, adf):
+    """region_summary.csv: fill an empty 'top_routers' from the routers of each region's flagged flows
+    (anomaly_kl leaves it empty because its router column is empty; the router is the conn_id prefix)."""
+    if "top_routers" not in rsum.columns or "region_id" not in rsum.columns or adf is None \
+            or "region_id" not in adf.columns or "router" not in adf.columns:
+        return rsum
+    cur = rsum["top_routers"].astype("string").str.strip()
+    empty = cur.isna() | (cur == "") | (cur.str.lower() == "nan")
+    if not empty.any():
+        return rsum
+    rid = pd.to_numeric(adf["region_id"], errors="coerce")
+    by_reg = {k: _mix(g["router"]) for k, g in adf.assign(_rid=rid).groupby("_rid")}
+    out = rsum.copy()                                  # never modify the cached table
+    fill = pd.to_numeric(out["region_id"], errors="coerce").map(by_reg)
+    out["top_routers"] = out["top_routers"].astype(object).where(~empty.to_numpy(), fill)
+    return out
 
 
 def flow_pick_labels(a, score_col, score_label):
@@ -1647,14 +1693,33 @@ def flow_page_metrics(all_df, adf):
     c[3].metric("Device makers flagged", f"{adf['oui'].nunique():,}" if "oui" in adf.columns else "—")
 
 
-def flow_anomaly_table(adf):
+# what 'region_id' means on each flow page (shown under the table and as the column's tooltip)
+REGION_HELP = {
+    "kde": ("**region_id** — the group of similar possible anomalies this flow belongs to. The flows are "
+            "flagged first (by their density score); only then are the flagged flows grouped by how alike "
+            "they are. **0, 1, 2, …** = group number (just a label, not a ranking); **−1** = a possible "
+            "anomaly that is not like enough to the others to form a group (a group needs at least 5 flows). "
+            "The group does not decide whether a flow is flagged."),
+    "kl": ("**region_id** — the group of similar flows this flow belongs to. Here the group IS what gets "
+           "tested: a flow is a possible anomaly because its whole group differs from the normal traffic. "
+           "The number is just a label (the order of the groups is given by region_rank)."),
+}
+
+
+def flow_anomaly_table(adf, region_help=None):
     """The same '🔴 Possible anomalies' table on every flow page (flow columns only, no method scores)."""
     st.markdown("#### 🔴 Possible anomalies")
     st.caption("Each row is a flow flagged as a possible anomaly (all of them — scroll the table). Pick one "
                "below to see it next to its closest **normal** flows and judge what stands out.")
     t = add_vendor_col(adf)
     cols = ["conn_id"] + [c for c in FLOW_TABLE_COLS if c in t.columns]
-    st.dataframe(t[cols], use_container_width=True, height=300, hide_index=True)
+    cfg = {}
+    if region_help and "region_id" in cols:
+        cfg["region_id"] = st.column_config.NumberColumn("region_id", help=region_help.replace("**", ""),
+                                                         format="%d")
+    st.dataframe(t[cols], use_container_width=True, height=300, hide_index=True, column_config=cfg or None)
+    if region_help and "region_id" in cols:
+        st.caption(region_help)
 
 
 def flow_compare_section(*, adf, all_df, score_col, score_label, group_label, normals_fn, normals_note,
@@ -1829,9 +1894,10 @@ def page_flow_experiment(title, subtitle, default_runs, runs_label, score_col, s
         st.warning("scores.csv has no conn_id/cid column."); return
 
     flow_page_metrics(all_df, adf)
-    flow_anomaly_table(adf)
+    flow_anomaly_table(adf, REGION_HELP.get(nearest_kind))
     rsum = read_csv_cached(os.path.join(run, "region_summary.csv"))
     if not rsum.empty:
+        rsum = fill_top_routers(rsum, adf).drop(columns=RSUM_HIDE, errors="ignore")
         with st.expander("What the flagged groups have in common (services, destinations, verdict)"):
             st.dataframe(rsum, use_container_width=True, height=280)
 
@@ -2658,46 +2724,12 @@ def page_sliding():
     sel_flag = st.sidebar.selectbox("Highlight", flag_opts, index=flag_opts.index("m5"))   # default: method 5
     anom_col = "anom_consensus" if sel_flag == "consensus" else f"anom_{sel_flag}"
 
-    # live thresholds: recompute EVERY method (m0..m5) + consensus in-app at the thresholds below.
-    # Everything (all metrics, plots, verdicts) updates live when you move a slider — no re-run.
+    # flags shown are the ones the run saved (no in-app threshold retuning)
     live = None
     live_th = None
     cons = None
     method_opts = ["m0", "m1", "m2", "m3", "m4", "m5"]
-    full_live = st.sidebar.checkbox("Live thresholds (recompute all methods)", value=False,
-                                    help="Recompute m0–m5 and the consensus in the app at the thresholds below. "
-                                         "Every metric and plot updates live; nothing is re-run offline.")
-    if full_live:
-        with st.sidebar.expander("Method thresholds", expanded=True):
-            interval = st.slider("m0 / m5 · interval × k  (lower = more)", 0.2, 3.0, 1.0, 0.05)
-            normdiff = st.slider("m2 / m5 · normalized-error τ  (lower = more)", 0.0, 1.0, 0.30, 0.01)
-            z = st.slider("m1 · z-score  (lower = more)", 1.0, 10.0, 4.0, 0.1)
-            mae_k = st.slider("m3 · MAE × k  (lower = more)", 1.0, 20.0, 5.0, 0.5)
-            mape_k = st.slider("m4 · MAPE × k  (lower = more)", 1.0, 20.0, 5.0, 0.5)
-            mape_min = st.slider("m4 · MAPE floor", 0.0, 2.0, 0.5, 0.05)
-            cap_frac = st.slider("Max anomalies per method (fraction, 0 = off)", 0.0, 0.5, 0.0, 0.01)
-        with st.sidebar.expander("What do these thresholds mean?", expanded=False):
-            st.markdown(
-                "Each method flags a bin where the **actual** value is too far from the model's **forecast**.\n\n"
-                "- **m0 · interval × k** — the model predicts a band it expects the value to stay in; m0 flags "
-                "values **outside** the band. `k` widens (k>1) or narrows (k<1) the band.\n"
-                "- **m2 · normalized-error τ** — flags when |actual − forecast| exceeds **τ × the series' value range** "
-                "(τ=0.3 ⇒ error bigger than 30% of the range).\n"
-                "- **m1 · z-score** — flags when the squared error is more than **z standard deviations** above its "
-                "running average (z=4 ⇒ very unusual).\n"
-                "- **m3 · MAE × k** — flags when the error is more than **k× the running average error**.\n"
-                "- **m4 · MAPE × k (+ floor)** — same as m3 but on **percentage** error (|error|/|actual|); the floor "
-                "ignores tiny values so near-zero bins don't blow up.\n"
-                "- **Max anomalies per method** — a **ceiling**: keep at most this fraction of bins (the highest-scoring) "
-                "per method; 0 = no cap.\n"
-                "- **Consensus** — a bin is flagged only where **all** selected methods agree (intersection).\n\n"
-                "**Rule of thumb: lower threshold = more sensitive = more anomalies.**")
-        cons_methods = st.sidebar.multiselect("Consensus methods (intersection)", method_opts, default=method_opts,
-                                              help="Consensus = a point flagged only where ALL selected methods agree.")
-        live_th = {"interval": interval, "normdiff": normdiff, "z": z, "mae_k": mae_k,
-                   "mape_k": mape_k, "mape_min": mape_min, "cap_frac": cap_frac,
-                   "cons_methods": cons_methods, "cons_min": len(cons_methods)}   # len = intersection
-    elif sel_flag == "consensus":
+    if sel_flag == "consensus":
         # retune the consensus from the SAVED per-method flags = intersection of the selected methods
         cons_methods = st.sidebar.multiselect("Consensus methods (intersection)", method_opts, default=method_opts,
                                               help="Consensus = flagged only where ALL selected methods agree.")
@@ -2976,6 +3008,43 @@ if os.path.exists(DOC_PDF):
                                file_name="dashboard_documentation.pdf", mime="application/pdf",
                                use_container_width=True,
                                help="The user guide: every page, control, colour and default of this app (PDF).")
+# ---- automatic updates (pipeline.py): when it finishes it touches <project>/.pipeline_stamp; every
+#      cached table is then dropped once, so all pages show the new data and the new runs ----
+PIPELINE_STAMP = os.path.join(PROJECT_ROOT, ".pipeline_stamp")
+
+
+@st.cache_resource(show_spinner=False)
+def _stamp_seen():
+    return {"mtime": None}
+
+
+def pipeline_info():
+    try:
+        mt = os.path.getmtime(PIPELINE_STAMP)
+    except OSError:
+        return None
+    seen = _stamp_seen()
+    if seen["mtime"] is not None and seen["mtime"] != mt:
+        st.cache_data.clear()
+        st.cache_resource.clear()
+        seen = _stamp_seen()
+    seen["mtime"] = mt
+    try:
+        with open(PIPELINE_STAMP) as fh:
+            return json.load(fh)
+    except Exception:
+        return {"updated": pd.Timestamp(mt, unit="s").isoformat()}
+
+
+_pinfo = pipeline_info()
+if _pinfo and _pinfo.get("updated"):
+    try:
+        _upd = pd.Timestamp(_pinfo["updated"]).strftime("%d %b %Y, %H:%M")
+    except Exception:
+        _upd = str(_pinfo["updated"])
+    st.sidebar.caption(f"🔄 Data updated automatically · last update **{_upd}**",
+                       help="New router logs are downloaded and the analyses re-run by the pipeline; "
+                            "each page shows its newest saved analysis first.")
 if not _HAVE_NETADDR:
     st.sidebar.caption("ℹ️ Vendor names need `netaddr` — `uv pip install netaddr` (offline IEEE registry).")
 

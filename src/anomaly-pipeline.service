@@ -1,0 +1,27 @@
+# Runs pipeline.py once: download new router logs, rebuild the data, re-run the analyses.
+# Started every hour by anomaly-pipeline.timer.
+#
+# Install (with pipeline.py + pipeline.toml in /mnt/anomaly_detection/src/):
+#   sudo cp anomaly-pipeline.service anomaly-pipeline.timer /etc/systemd/system/
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now anomaly-pipeline.timer
+#   systemctl list-timers anomaly-pipeline.timer     # when it runs next
+#   sudo systemctl start anomaly-pipeline            # run it now (returns when it finishes)
+#   journalctl -u anomaly-pipeline -f                # live log
+[Unit]
+Description=Anomaly pipeline: download new router logs and re-run the analyses
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=root
+WorkingDirectory=/mnt/anomaly_detection
+Environment=ANOMALY_ROOT=/mnt/anomaly_detection
+ExecStart=/root/.venv/bin/python /mnt/anomaly_detection/src/pipeline.py --config /mnt/anomaly_detection/src/pipeline.toml
+# lower priority than the dashboard, so the app stays responsive while the analyses run
+Nice=10
+IOSchedulingClass=best-effort
+IOSchedulingPriority=7
+# a long analysis must not be cut off by systemd (each analysis has its own timeout in pipeline.toml)
+TimeoutStartSec=infinity

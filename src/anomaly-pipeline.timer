@@ -1,0 +1,12 @@
+# Starts anomaly-pipeline.service every hour at :17 (if a run is still going, the next one
+# just exits). Each analysis decides on its own how often it really runs (every_hours).
+[Unit]
+Description=Run the anomaly pipeline every hour
+
+[Timer]
+OnCalendar=*-*-* *:17:00
+Persistent=true
+RandomizedDelaySec=60
+
+[Install]
+WantedBy=timers.target

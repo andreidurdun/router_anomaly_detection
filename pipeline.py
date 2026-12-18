@@ -34,10 +34,12 @@ USAGE — everything, or one step at a time
   python pipeline.py <step> --dry-run     # show what it would do, change nothing
 
   When the analysis machine cannot reach the log server, download on a machine that can and send
-  the logs over with scp (set [push] target in that machine's config):
+  the logs over with ssh (set [push] target in that machine's config):
   python pipeline.py fetch  --config laptop.toml    # download + push (only the new files)
-  python pipeline.py push   --config laptop.toml    # retry sending what is still pending
-  python pipeline.py push --force --config laptop.toml   # send every local log file
+  python pipeline.py push   --config laptop.toml    # send every local log not sent yet (or grown)
+  python pipeline.py push --force --config laptop.toml   # send every local log file again
+  python pipeline.py push --mark-sent --config laptop.toml   # after copying the logs by hand (tar):
+                                                              # record them as sent, send nothing
   python pipeline.py --list               # data files + analyses, and when each was last built / run
 """
 import argparse
@@ -47,6 +49,7 @@ try:
 except ImportError:                   # Windows (download + push on a laptop)
     fcntl = None
     import msvcrt
+import gzip
 import hashlib
 import html.parser
 import importlib.util
@@ -57,6 +60,9 @@ import shlex
 import shutil
 import subprocess
 import sys
+import tarfile
+import tempfile
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -273,7 +279,7 @@ def _file_time_s(name):
     return int(m.group(1)) / 1000 if m else None
 
 
-def sync(cfg, dry_run=False):
+def sync(cfg, dry_run=False, on_done=None):
     """Download new/grown log files. Returns {router: [changed file names]}.
 
     Requests made: 1 listing per router, plus a size check (HEAD) ONLY for files that may still be
@@ -382,17 +388,26 @@ def sync(cfg, dry_run=False):
         os.makedirs(os.path.dirname(lp), exist_ok=True)
         return item, http.download(url, lp)
 
-    with ThreadPoolExecutor(max_workers=int(s["workers"])) as ex:
+    ex = ThreadPoolExecutor(max_workers=int(s["workers"]))
+    try:
         futs = [ex.submit(get, t) for t in todo]
         for i, fu in enumerate(as_completed(futs), 1):
             try:
                 (r, f, *_), n = fu.result()
                 changed.setdefault(r, []).append(f); total += n
+                if on_done is not None:
+                    on_done(r, f)
             except Exception as e:
                 log(f"sync: download failed: {e}")
                 errors.append("download")
             if i % 200 == 0:
                 log(f"sync: {i}/{len(todo)} files ({time.time() - t2:.0f}s)")
+    except KeyboardInterrupt:
+        ex.shutdown(wait=False, cancel_futures=True)   # stop now: drop the files not started yet
+        log(f"sync: stopped by Ctrl+C after {sum(len(v) for v in changed.values())} of {len(todo)} files "
+            f"— run the same command again to continue")
+        raise
+    ex.shutdown()
     if not errors:
         atomic_json(open_path, open_now)
     log(f"sync: downloaded {sum(len(v) for v in changed.values())} files ({human(total)}) "
@@ -658,10 +673,6 @@ ALL_STEPS = {"all": STEPS, "download": ("download",), "push": ("push",), "fetch"
              "prepare": ("prepare",), "detect": ("detect",)}
 
 
-def pending_path(cfg):
-    return os.path.join(cfg["paths"]["state_dir"], "push_pending.json")
-
-
 def do_download(cfg, a, state):
     if not cfg["server"]["url"]:
         log("download: skipped — no server.url in the config (logs arrive by copy)")
@@ -670,75 +681,141 @@ def do_download(cfg, a, state):
         changed = sync(cfg, dry_run=a.dry_run)
         if changed and not a.dry_run:
             state["last_download"] = now_iso()
-            if cfg["push"]["target"]:                  # remember what still has to be sent
-                pend = load_json(pending_path(cfg), {})
-                for r, fs in changed.items():
-                    pend[r] = sorted(set(pend.get(r, [])) | set(fs), key=_file_order)
-                atomic_json(pending_path(cfg), pend)
         return True
+    except KeyboardInterrupt:
+        log("download: stopped (Ctrl+C) — the files downloaded so far are kept (and will be sent by 'push')")
+        raise
     except Exception as e:
         log(f"download: FAILED: {e}")
         return False
 
 
+def sent_path(cfg):
+    return os.path.join(cfg["paths"]["state_dir"], "push_sent.json")
+
+
 def do_push(cfg, a, state):
-    """Send the downloaded logs to the analysis machine with scp: only what was downloaded since the last
-    successful push (kept in push_pending.json, so a failed push is retried next time). --force = all."""
+    """Send the local logs to the analysis machine over ssh (a gzip-compressed tar stream; scp is
+    blocked on some Windows laptops). The laptop remembers what it sent (name +
+    size, push_sent.json): every run sends each log that was never sent or has grown since — so nothing
+    is missed whatever was interrupted (Ctrl+C, sleep, network). --force = send everything again;
+    --mark-sent = record everything as sent without sending (after copying the logs another way)."""
     u, logs_dir = cfg["push"], cfg["paths"]["logs_dir"]
     if not u["target"] or ":" not in u["target"]:
         log("push: set push.target = \"user@host:/folder\" in the config"); return False
     host, rdir = u["target"].split(":", 1)
     rdir = rdir.rstrip("/") or "/"
-    if a.force:
-        pend = {}
-        for rd in router_dirs(cfg):
-            fs = sorted((f for f in os.listdir(rd) if re.match(cfg["server"]["file_pattern"], f)), key=_file_order)
-            if fs:
-                pend[os.path.basename(rd)] = fs
-    else:
-        pend = load_json(pending_path(cfg), {})
-    n = sum(len(v) for v in pend.values())
+    fpat = re.compile(cfg["server"]["file_pattern"])
+    sent = {} if a.force else load_json(sent_path(cfg), {})
+    todo = {}
+    for rd in router_dirs(cfg):
+        r = os.path.basename(rd)
+        with os.scandir(rd) as it:
+            have = {e.name: e.stat().st_size for e in it if e.is_file() and fpat.match(e.name)}
+        got = sent.get(r, {})
+        fs = sorted((f for f, n in have.items() if got.get(f) != n), key=_file_order)
+        if fs:
+            todo[r] = [(f, have[f]) for f in fs]
+    n = sum(len(v) for v in todo.values())
+    if a.mark_sent:
+        for r, fs in todo.items():
+            sent.setdefault(r, {}).update(dict(fs))
+        atomic_json(sent_path(cfg), sent)
+        log(f"push: recorded {n} files as already sent (nothing was copied)")
+        return True
     if not n:
         log("push: nothing new to send"); return True
-    log(f"push: {n} files of {len(pend)} routers -> {u['target']}")
+    log(f"push: {n} files of {len(todo)} routers -> {u['target']}")
     if a.dry_run:
         return True
     opts = (["-o", "BatchMode=yes"] if u["batch_mode"] else []) + [str(o) for o in u["ssh_options"]]
-    ssh = ["ssh", "-p", str(u["port"])] + opts + [host]
-    scp = ["scp", "-q", "-p", "-P", str(u["port"])] + opts
-    # 1) create the router folders that may not exist yet (one ssh call)
-    dirs = " ".join(shlex.quote(f"{rdir}/{r}") for r in pend)
+    # full path, as the terminal finds it (on Windows, starting a bare name can fail: WinError 5)
+    ssh = [shutil.which("ssh") or "ssh", "-p", str(u["port"])] + opts + [host]
+    # everything in ONE compressed stream; the remote tar names each file it unpacks (-v), so what
+    # arrived is recorded as it goes and an interrupted push resumes where it stopped
+    untar = ssh[:-1] + ["-o", "ServerAliveInterval=60", "-o", "ServerAliveCountMax=5", host,
+                        f"tar -xzvf - --no-same-owner -C {shlex.quote(rdir)}"]
     t0 = time.time()
-    r = subprocess.run(ssh + [f"mkdir -p {dirs}"], capture_output=True, text=True, timeout=300)
+    # router folders, one ssh call; the list goes through stdin (on the command line, hundreds of
+    # folders exceed the Windows limit: WinError 206)
+    dirs = "\0".join(f"{rdir}/{r}" for r in todo)
+    r = subprocess.run(ssh + ["xargs -0 mkdir -p --"], input=dirs, capture_output=True, text=True,
+                       timeout=300)
     if r.returncode != 0:
         log(f"push: FAILED to reach {host}: {(r.stderr or r.stdout).strip()[:300]}"); return False
-    # 2) copy, router by router, in batches
-    ok, sent = True, 0
-    for router, files in list(pend.items()):
-        done = []
-        k = int(u["files_per_call"])
-        for i in range(0, len(files), k):
-            batch = [f for f in files[i:i + k] if os.path.exists(os.path.join(logs_dir, router, f))]
-            if not batch:
-                done += files[i:i + k]; continue
-            # relative paths from the logs folder: no 'C:' drive letter that scp could take for a host
-            cmd = scp + [f"{router}/{f}" for f in batch] + [f"{host}:{rdir}/{router}/"]
-            r = subprocess.run(cmd, capture_output=True, text=True, timeout=3600, cwd=logs_dir)
-            if r.returncode != 0:
-                log(f"push: {router}: scp failed: {(r.stderr or r.stdout).strip()[:300]}")
-                ok = False; break
-            done += files[i:i + k]; sent += len(batch)
-        left = [f for f in files if f not in set(done)]
-        if left:
-            pend[router] = left
-        else:
-            pend.pop(router, None)
-        if not a.force:
-            atomic_json(pending_path(cfg), pend)          # progress is kept even if a later router fails
+    items = [(router, f, size) for router, files in todo.items() for f, size in files]
+    by_name = {f"{router}/{f}": (router, f, size) for router, f, size in items}
+    done, n_sent = [], [0]                     # names the remote tar reported / how many recorded
+
+    def record(names):
+        for name in names[n_sent[0]:]:
+            if name in by_name:
+                router, f, size = by_name[name]
+                sent.setdefault(router, {})[f] = size
+        n_sent[0] = max(n_sent[0], len(names))
+
+    def progress(n_written):
+        record(done[:-1])                      # the last name may still be unpacking
+        atomic_json(sent_path(cfg), sent)
+        log(f"push: {n_written}/{n} files compressed and sent, {n_sent[0]} confirmed "
+            f"({time.time() - t0:.0f}s)")
+
+    err = "interrupted"
+    try:
+        err = _send_tar(untar, logs_dir, items, done, progress)
+    finally:
+        record(done if err is None else done[:-1])
+        atomic_json(sent_path(cfg), sent)                  # what was sent stays recorded, even on Ctrl+C
+    ok = err is None
     if ok:
         state["last_push"] = now_iso()
-    log(f"push: sent {sent} files in {time.time() - t0:.0f}s" + ("" if ok else " — the rest will be retried next time"))
+    else:
+        log(f"push: ssh transfer failed: {err[:300]}")
+    log(f"push: sent {n_sent[0]} files in {time.time() - t0:.0f}s" +
+        ("" if ok else " — the rest will be sent next time"))
     return ok
+
+
+def _send_tar(untar, logs_dir, items, done, progress, every=2000):
+    """Stream router/<file> for all items as one .tar.gz into 'ssh host tar -xzv' (file dates kept).
+    The names the remote tar prints are appended to done; progress(n) is called every 'every' files.
+    Returns None when the remote side unpacked everything, otherwise the error text."""
+    with tempfile.TemporaryFile() as errf:        # a file, not a pipe: ssh can never block on it
+        proc = subprocess.Popen(untar, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=errf)
+
+        def read_names():
+            for line in proc.stdout:
+                done.append(line.decode("utf-8", "replace").rstrip("\r\n").removeprefix("./"))
+        reader = threading.Thread(target=read_names, daemon=True); reader.start()
+        problem = None
+        try:
+            with gzip.GzipFile(fileobj=proc.stdin, mode="wb", compresslevel=6, mtime=0) as gz, \
+                    tarfile.open(fileobj=gz, mode="w|", format=tarfile.PAX_FORMAT) as tf:
+                for i, (router, f, _n) in enumerate(items, 1):
+                    path = os.path.join(logs_dir, router, f)
+                    ti = tf.gettarinfo(path, arcname=f"{router}/{f}")
+                    ti.uid = ti.gid = 0; ti.uname = ti.gname = ""; ti.mode = 0o644
+                    with open(path, "rb") as fh:
+                        tf.addfile(ti, fh)
+                    if i % every == 0:
+                        progress(i)
+        except OSError as e:                      # ssh ended early (it says why on stderr) or a local error
+            problem = str(e)
+        except BaseException:                     # Ctrl+C: stop ssh, keep what was confirmed
+            proc.kill(); proc.wait(); reader.join(5)
+            raise
+        finally:
+            try:
+                proc.stdin.close()
+            except OSError:
+                pass
+        rc = proc.wait()
+        reader.join()
+        errf.seek(0)
+        msg = errf.read().decode("utf-8", "replace").strip()
+    if rc == 0 and problem is None:
+        return None
+    return msg or problem or f"ssh exit code {rc}"
 
 
 def do_prepare(cfg, a, state, run_dir, only):
@@ -821,7 +898,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("step", nargs="?", default="all", choices=tuple(ALL_STEPS),
                     help="all (default: download+prepare+detect) | download | prepare | detect | "
-                         "push (send the downloaded logs with scp) | fetch (download + push)")
+                         "push (send the downloaded logs over ssh) | fetch (download + push)")
     ap.add_argument("--config", default=os.path.join(HERE, "pipeline.toml"))
     ap.add_argument("--dry-run", action="store_true", help="show what would happen, change nothing")
     ap.add_argument("--force", action="store_true",
@@ -830,6 +907,8 @@ def main():
     ap.add_argument("--only", default="",
                     help="comma-separated names: data files for 'prepare', analyses for 'detect'")
     ap.add_argument("--list", action="store_true", help="list the data files and analyses, with their last run")
+    ap.add_argument("--mark-sent", action="store_true",
+                    help="push: record every local log as already sent, without sending (after a manual copy)")
     # older spellings, kept so existing commands keep working
     ap.add_argument("--sync-only", action="store_true", help=argparse.SUPPRESS)
     ap.add_argument("--no-sync", action="store_true", help=argparse.SUPPRESS)
@@ -917,4 +996,7 @@ def main():
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        sys.exit(130)

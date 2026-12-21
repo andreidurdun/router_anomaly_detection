@@ -29,6 +29,10 @@ USAGE
       --channels packet_count,fwd_mean_iat,fwd_mean_packet_size,bwd_mean_iat,bwd_mean_packet_size \
       --reg concat --pca-dim 32 --anomaly-frac 0.05
 
+  # per device maker (OUI) and flow length, without HTTPS/QUIC (port 443) -> results/kde_oui/<run>/:
+  python src/methods/kde_anomaly.py --csv data/.../features.parquet --per-oui \
+      --length-groups 30,120,480,1440 --exclude-ports 443
+
   # reuse cached embeddings (skip Chronos):
   python src/methods/kde_anomaly.py --emb results/kde/<run>/embeddings_proj.npz --anomaly-frac 0.05
 """
@@ -102,15 +106,31 @@ def main():
                          "file (not --emb). Empty (default) = one analysis over all flows, as before.")
     ap.add_argument("--min-group-size", type=int, default=300,
                     help="a length group with fewer flows is merged into its neighbour (default 300)")
+    ap.add_argument("--exclude-ports", default="",
+                    help="leave out every flow whose source or destination port is in this list, e.g. "
+                         "443 = HTTPS (TCP) and QUIC (UDP). Empty (default) = keep all flows.")
+    ap.add_argument("--per-oui", action="store_true",
+                    help="KDE per device maker: inside each length group (or over all flows), every OUI with "
+                         ">= --min-oui-flows flows gets its own projection, density and threshold, so a flow "
+                         "is compared only with flows of the same device maker (and similar duration). "
+                         "Results in results/kde_oui/<run>/ with oui_group (+ length_group) columns; per-pool "
+                         "details in [group_<k>/]oui_<OUI>/. Flows of smaller OUIs are not analysed.")
+    ap.add_argument("--min-oui-flows", type=int, default=50,
+                    help="--per-oui: minimum flows of an OUI (in a length group) to analyse it (default 50)")
     args = ap.parse_args()
     channels = [c.strip() for c in args.channels.split(",") if c.strip()]
+    try:
+        args.exclude_ports = AK.parse_ports(args.exclude_ports)
+    except ValueError as e:
+        print(e); return
     reg = args.reg
     if reg not in ("mean", "concat", "target"):
         reg = channels.index(reg) if reg in channels else (int(reg) if reg.lstrip("-").isdigit() else "concat")
 
     # ---- get projected embeddings: from cache, or embed with Chronos-2 ----
-    if args.emb and args.length_groups:
-        print("--length-groups needs the flows' durations: give the features file (--csv), not --emb."); return
+    if args.emb and (args.length_groups or args.per_oui or args.exclude_ports):
+        print("--length-groups / --per-oui / --exclude-ports need the flows: give the features file (--csv), "
+              "not --emb."); return
     meta_df = None
     flows = None
     emb_raw = None
@@ -139,7 +159,7 @@ def main():
         _log(f"flow filter: {_filt}")
         flows = AK.load_flows(path, channels, args.bin, args.min_bins, args.min_packets,
                               "packet_count", max_flows=args.max_flows, seed=args.seed,
-                              min_minutes=args.min_minutes)
+                              min_minutes=args.min_minutes, exclude_ports=args.exclude_ports)
         _log(f"kept {len(flows):,} flows after filtering")
         if len(flows) < 20:
             print("too few flows after filtering."); return
@@ -154,6 +174,9 @@ def main():
             groups = AK.length_groups(flows, args.length_groups, args.min_group_size, args.bin)
         except ValueError as e:
             print(e); return
+        if args.per_oui:
+            _run_per_oui(flows, groups, cids, emb_raw, meta_df, path, args, channels)
+            return
         if groups is not None:
             _run_length_groups(flows, groups, cids, emb_raw, meta_df, path, args, channels)
             return
@@ -207,9 +230,90 @@ def _run_length_groups(flows, groups, cids, emb_raw, meta_df, path, args, channe
     _log(f"length groups combined -> {out_dir}")
 
 
-def _analyse(P, cids, flows, meta_df, emb_raw, out_dir, args, channels):
+def _oui_pools(idx, cids, meta_df, min_n):
+    """--per-oui: [(OUI, flow indices)] of the device makers with >= min_n flows among `idx`, largest
+    first. The OUI is normalised as in anomaly_kl_oui.py (first 3 bytes, e.g. '087C39'); a randomised
+    MAC keeps its own (random) OUI, as there."""
+    import anomaly_kl_mac as K
+    if meta_df is None or "oui" not in meta_df.columns:
+        return []
+    o = (meta_df.drop_duplicates("cid").set_index("cid")["oui"]
+         .reindex([str(c) for c in cids[idx]]).map(K.normalize_oui))
+    s = pd.Series(np.asarray(idx), index=o.to_numpy())
+    s = s[s.index.notna()]
+    pools = [(str(k), np.sort(v.to_numpy())) for k, v in s.groupby(level=0)]
+    return sorted([p for p in pools if len(p[1]) >= min_n], key=lambda p: -len(p[1]))
+
+
+def _run_per_oui(flows, groups, cids, emb_raw, meta_df, path, args, channels):
+    """--per-oui: one KDE analysis per (length group, OUI) pool in [group_<k>/]oui_<OUI>/; the pools of a
+    length group are combined in it (oui_group column), then the length groups at the top of the run
+    folder (length_group column), so the run reads like an ordinary KDE run."""
+    import shutil
+    out_dir = args.out_dir or _out_dir(args, path)
+    os.makedirs(out_dir, exist_ok=True)
+    gl = groups or [{"label": "all lengths", "lo": 0.0, "hi": np.inf, "idx": np.arange(len(cids))}]
+    if groups:
+        _log(f"length groups (min {args.min_group_size} flows each): " +
+             "; ".join(f"{g['label']}: {len(g['idx']):,}" for g in groups))
+    sums = ("n_flows", "n_anomalies", "n_regions")
+    done, info, lines = [], [], []
+    for k, g in enumerate(gl):
+        sub = f"group_{k + 1}"
+        gdir = os.path.join(out_dir, sub) if groups else out_dir
+        pools = _oui_pools(g["idx"], cids, meta_df, args.min_oui_flows)
+        n_small = len(g["idx"]) - sum(len(p[1]) for p in pools)
+        _log(f"===== {g['label']}: {len(g['idx']):,} flows -> {len(pools)} device makers with >= "
+             f"{args.min_oui_flows} flows ({n_small:,} flows of smaller ones not analysed) =====")
+        done_o, info_o = [], []
+        for j, (o, idx) in enumerate(pools):
+            _log(f"--- [{g['label']}] OUI {o} ({j + 1}/{len(pools)}): {len(idx):,} flows ---")
+            gcids = cids[idx]
+            gmeta = meta_df[meta_df["cid"].isin(set(gcids))] if meta_df is not None else None
+            P = KDE._project(emb_raw[idx], args.pca_dim, robust=args.robust_scale)
+            odir = os.path.join(gdir, f"oui_{o}")
+            os.makedirs(odir, exist_ok=True)
+            n_anom = _analyse(P, gcids, [flows[i] for i in idx], gmeta, emb_raw[idx], odir, args, channels,
+                              plots=False)
+            done_o.append((f"oui_{o}", o))
+            info_o.append({"oui": o, "n_flows": int(len(idx)), "n_flagged": int(n_anom)})
+        if not done_o:
+            lines.append(f"  {g['label']}: {len(g['idx']):,} flows -> skipped (no device maker with >= "
+                         f"{args.min_oui_flows} flows)")
+            if groups:
+                shutil.rmtree(gdir, ignore_errors=True)
+            continue
+        AK.merge_group_outputs(gdir, done_o, col="oui_group")
+        cfg = AK.write_group_config(gdir, done_o, info_o, sums=sums,
+                                    overrides={"per_oui": True, "min_oui_flows": args.min_oui_flows},
+                                    key="ouis")
+        n_fl, n_an = int(cfg.get("n_flows", 0)), int(cfg.get("n_anomalies", 0))
+        done.append((sub, g["label"]))
+        info.append({"group": sub, "label": g["label"], "min_minutes": g["lo"],
+                     "max_minutes": None if np.isinf(g["hi"]) else g["hi"], "n_flows": n_fl,
+                     "n_ouis": len(done_o), "n_flagged": n_an})
+        lines.append(f"  {g['label']}: {n_fl:,} flows in {len(done_o)} device makers, {n_an:,} anomalies"
+                     + (f"  ({sub}/)" if groups else ""))
+    if not done:
+        shutil.rmtree(out_dir, ignore_errors=True)
+        print("no device maker could be analysed."); return
+    if groups:
+        AK.merge_group_outputs(out_dir, done)
+        cfg = AK.write_group_config(out_dir, done, info, sums=sums,
+                                    overrides={"per_oui": True, "min_oui_flows": args.min_oui_flows})
+    with open(os.path.join(out_dir, "summary.txt"), "w") as fh:
+        fh.write("KDE anomaly detection per device maker (OUI)" + (", per length group" if groups else "") + "\n")
+        fh.write(f"features: {path}\n")
+        fh.write(f"flows analysed: {cfg.get('n_flows', 0):,}   anomalies: {cfg.get('n_anomalies', 0):,}   "
+                 f"regions: {cfg.get('n_regions', 0):,}\n")
+        fh.write("\n".join(lines) + "\n")
+    _log(f"per device maker combined -> {out_dir}")
+
+
+def _analyse(P, cids, flows, meta_df, emb_raw, out_dir, args, channels, plots=True):
     """KDE score -> threshold -> regions -> outputs + plots for ONE pool of flows (all flows, or one
-    length group) whose projected embeddings are P. Returns the number of anomalies."""
+    length group) whose projected embeddings are P. Returns the number of anomalies.
+    plots=False (--per-oui, many small pools): only the tables, incl. nearest_normal.csv."""
     # ---- KDE scoring ----
     _log(f"KDE scoring (bandwidth={args.bandwidth}"
          + (", leave-one-out" if args.leave_one_out else "") + ") ...")
@@ -265,13 +369,14 @@ def _analyse(P, cids, flows, meta_df, emb_raw, out_dir, args, channels):
     # ---- plots (anomaly_kl style) ----
     oui_P = (meta_df.set_index("cid")["oui"].reindex([str(c) for c in cids]).to_numpy()
              if meta_df is not None and "oui" in meta_df.columns else None)
-    _plot_clustering(out_dir, P, anomaly, region, sig_ids)
-    _plot_score_dist(out_dir, scores, thr, args.anomaly_frac)
-    _plot_regions_map(out_dir, P, region, sig_ids, scores, oui_P)
-    _plot_validation(out_dir, P, scores, anomaly, region, sig_ids)
+    if plots:
+        _plot_clustering(out_dir, P, anomaly, region, sig_ids)
+        _plot_score_dist(out_dir, scores, thr, args.anomaly_frac)
+        _plot_regions_map(out_dir, P, region, sig_ids, scores, oui_P)
+        _plot_validation(out_dir, P, scores, anomaly, region, sig_ids)
     if flows is not None:
         _plot_anomalies_vs_nearest(out_dir, P, scores, anomaly, flows, channels,
-                                   int(args.nearest_k), int(args.max_anom_plots))
+                                   int(args.nearest_k), int(args.max_anom_plots), draw=plots)
     _summary(out_dir, args, len(P), scores, anomaly, sig_ids, bw, sc, meta_df)
     _log(f"results -> {out_dir}")
     return int(anomaly.sum())
@@ -343,16 +448,22 @@ def _config(out_dir, args, n, bw, n_anom, n_reg):
     json.dump({"method": "KDE", "n_flows": n, "bandwidth": bw, "anomaly_frac": args.anomaly_frac,
                "n_anomalies": n_anom, "n_regions": n_reg, "reg": args.reg, "pca_dim": args.pca_dim,
                "channels": args.channels, "bin": args.bin, "min_bins": args.min_bins,
-               "min_packets": args.min_packets, "leave_one_out": args.leave_one_out, "seed": args.seed},
+               "min_packets": args.min_packets, "min_minutes": args.min_minutes,
+               "exclude_ports": list(getattr(args, "exclude_ports", []) or []),
+               "leave_one_out": args.leave_one_out, "seed": args.seed},
               open(os.path.join(out_dir, "run_config.json"), "w"), indent=2)
 
 
 def _out_dir(args, path):
     tag = os.path.splitext(os.path.basename(path))[0][:8]
-    base = os.path.join(args.root, "results", "kde")
+    base = os.path.join(args.root, "results", "kde_oui" if getattr(args, "per_oui", False) else "kde")
     d = os.path.join(base, f"{tag}_reg-{args.reg}_pca{args.pca_dim}_af{int(args.anomaly_frac*100)}_seed{args.seed}")
+    if getattr(args, "per_oui", False):
+        d += f"_oui{args.min_oui_flows}"
     if getattr(args, "length_groups", ""):
         d += "_len"
+    if getattr(args, "exclude_ports", None):
+        d += "_no" + "-".join(map(str, args.exclude_ports))
     os.makedirs(base, exist_ok=True)
     run = 1
     while os.path.exists(f"{d}_run{run}"):
@@ -444,12 +555,26 @@ def _plot_regions_map(out_dir, P, region, sig_ids, scores, oui_P):
     plt.close(fig)
 
 
-def _plot_anomalies_vs_nearest(out_dir, P, scores, anomaly, flows, channels, k, cap):
+def _plot_anomalies_vs_nearest(out_dir, P, scores, anomaly, flows, channels, k, cap, draw=True):
     """For each anomalous flow, draw its channels (red) over its k nearest NORMAL flows
     (green) in the embedding -- so you see what the anomaly does differently. Also writes
-    nearest_normal.csv (anomaly cid -> nearest normal cids and distances)."""
+    nearest_normal.csv (anomaly cid -> nearest normal cids and distances). draw=False: only the
+    csv, for every anomaly (no PDF, no cap)."""
     from sklearn.neighbors import NearestNeighbors
     import pandas as pd
+    if not draw:
+        a_idx, n_idx = np.flatnonzero(anomaly), np.flatnonzero(~anomaly)
+        if len(a_idx) == 0 or len(n_idx) == 0:
+            return
+        kk = min(k, len(n_idx))
+        order = a_idx[np.argsort(-scores[a_idx])]
+        dist, nbr = NearestNeighbors(n_neighbors=kk).fit(P[n_idx]).kneighbors(P[order])
+        pd.DataFrame([{"anomaly_cid": flows[ai]["cid"], "anomaly_score": float(scores[ai]),
+                       "nearest_normal_cids": "; ".join(flows[n_idx[j]]["cid"] for j in nbr[oi]),
+                       "nearest_dists": "; ".join(f"{d:.3f}" for d in dist[oi])}
+                      for oi, ai in enumerate(order)]).to_csv(os.path.join(out_dir, "nearest_normal.csv"),
+                                                              index=False)
+        return
     plt = _mpl()
     from matplotlib.backends.backend_pdf import PdfPages
     a_idx = np.flatnonzero(anomaly)

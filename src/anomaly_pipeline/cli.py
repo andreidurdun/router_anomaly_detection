@@ -40,6 +40,11 @@ USAGE — everything, or one step at a time
   python pipeline.py push --mark-sent --config laptop.toml   # after copying the logs by hand (tar):
                                                               # record them as sent, send nothing
   python pipeline.py --list               # data files + analyses, and when each was last built / run
+
+  With [packets] store_dir set, 'prepare' first converts the closed log files (all but the newest of
+  each router) into the packet store and builds the data files from it; the converted logs can then go:
+  python pipeline.py delete-logs --dry-run   # list the converted log files that would be deleted
+  python pipeline.py delete-logs             # delete them (the newest file of each router is kept)
 """
 import argparse
 import datetime as dt
@@ -56,14 +61,14 @@ from .common import atomic_json, data_fingerprint, load_json, log, now_iso
 from .config import expand, load_config
 from .detect import do_detect
 from .download import do_download
-from .prepare import do_prepare
+from .prepare import do_delete_logs, do_prepare
 from .push import do_push
 
 # the default config: pipeline.toml next to pipeline.py (the folder that holds anomaly_pipeline/)
 SRC_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 STEPS = ("download", "prepare", "detect")
 ALL_STEPS = {"all": STEPS, "download": ("download",), "push": ("push",), "fetch": ("download", "push"),
-             "prepare": ("prepare",), "detect": ("detect",)}
+             "prepare": ("prepare",), "detect": ("detect",), "delete-logs": ("delete-logs",)}
 
 
 def parse_args(argv=None):
@@ -71,7 +76,8 @@ def parse_args(argv=None):
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("step", nargs="?", default="all", choices=tuple(ALL_STEPS),
                     help="all (default: download+prepare+detect) | download | prepare | detect | "
-                         "push (send the downloaded logs over ssh) | fetch (download + push)")
+                         "push (send the downloaded logs over ssh) | fetch (download + push) | "
+                         "delete-logs (delete the logs already converted to the packet store)")
     ap.add_argument("--config", default=os.path.join(SRC_DIR, "pipeline.toml"))
     ap.add_argument("--dry-run", action="store_true", help="show what would happen, change nothing")
     ap.add_argument("--force", action="store_true",
@@ -167,6 +173,8 @@ def main(argv=None):
         ok &= do_push(cfg, a, state)
         if not a.dry_run:
             atomic_json(state_path, state)
+    if "delete-logs" in steps:
+        ok &= do_delete_logs(cfg, a)
     if "prepare" in steps:
         res, rewrote = do_prepare(cfg, a, state, run_dir, only if a.step == "prepare" else set())
         ok &= res
@@ -174,7 +182,8 @@ def main(argv=None):
         if not a.dry_run:
             atomic_json(state_path, state)
     if "detect" in steps:
-        if a.step == "detect" and state.get("prepared_fp") and state.get("prepared_fp") != data_fingerprint(cfg)[0]:
+        logs_fp = state.get("logs_fp", state.get("prepared_fp"))
+        if a.step == "detect" and logs_fp and logs_fp != data_fingerprint(cfg)[0]:
             log("detect: note — newer logs were downloaded but not prepared yet; "
                 "the analyses use the data files as they are (run 'prepare' first to include them)")
         res, ran = do_detect(cfg, a, state, state_path, run_dir, only if a.step == "detect" else set())

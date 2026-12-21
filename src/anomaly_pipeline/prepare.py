@@ -9,9 +9,16 @@ from .common import (atomic_json, data_fingerprint, load_json, log, now_iso, rou
                      router_fingerprint, run_cmd)
 from .config import expand, script_path
 
-# [[extract]] kind -> the extractor whose process_router() is reused (one router per worker)
+# [[extract]] kind -> the extractor whose process_router() / process_store() is reused (one router per worker)
 EXTRACTOR_SCRIPT = {"flows": "extractors/new_data_feature_extractor.py",
                     "oui_series": "extractors/oui_series_extractor.py"}
+PACKET_SCRIPT = "extractors/packet_store.py"
+
+
+def store_dir(cfg):
+    """The packet store folder ([packets] store_dir), or '' when the data files are built from the logs."""
+    d = cfg.get("packets", {}).get("store_dir", "")
+    return os.path.abspath(expand(d, cfg)) if d else ""
 
 
 def _load_module(path, name):
@@ -21,14 +28,22 @@ def _load_module(path, name):
     return mod
 
 
-def _extract_router(kind, script, rdir, out_path, bin_s):
-    """Worker: one router -> one parquet part with the project's own extractor code."""
+def _extract_router(kind, script, rdir, out_path, bin_s, store_router=""):
+    """Worker: one router -> one parquet part with the project's own extractor code (from the router's
+    logs, or from its packet store when store_router is given)."""
+    import sys
+    if os.path.dirname(script) not in sys.path:        # process_store imports packet_store next to it
+        sys.path.insert(0, os.path.dirname(script))
     mod = _load_module(script, f"_extractor_{kind}")
     name = os.path.basename(rdir.rstrip("/"))
     tmp = out_path + ".tmp"
     if os.path.exists(tmp):
         os.remove(tmp)
-    if kind == "flows":        # new_data_feature_extractor.process_router(dir, id, out, router_name, bin_s)
+    if kind == "flows" and store_router:
+        res = mod.process_store(store_router, name[:12], tmp, router_name=name, bin_s=bin_s)
+    elif kind == "oui_series" and store_router:
+        res = mod.process_store(store_router, name[:12], tmp, bin_s)
+    elif kind == "flows":        # new_data_feature_extractor.process_router(dir, id, out, router_name, bin_s)
         res = mod.process_router(rdir, name[:12], tmp, router_name=name, bin_s=bin_s)
     elif kind == "oui_series":  # oui_series_extractor.process_router(dir, name, out, bin_s)
         res = mod.process_router(rdir, name[:12], tmp, bin_s)
@@ -56,7 +71,8 @@ def extract(cfg, product, force=False):
     man_path = os.path.join(cache, "manifest.json")
     man = load_json(man_path, {})
     fpat = re.compile(cfg["server"]["file_pattern"])
-    code_sig = f"{os.path.getmtime(script)}:{bin_s}"          # re-extract all if the extractor changed
+    sdir = store_dir(cfg)
+    code_sig = f"{os.path.getmtime(script)}:{bin_s}" + (":store" if sdir else "")   # re-extract all if the extractor changed
     if man.get("_code") != code_sig:
         man = {"_code": code_sig}
 
@@ -65,7 +81,10 @@ def extract(cfg, product, force=False):
     jobs = []
     for rd in rdirs:
         r = os.path.basename(rd)
-        fp, _ = router_fingerprint(rd, fpat)
+        if sdir:
+            fp = "store:" + _PS(cfg).store_fingerprint(os.path.join(sdir, r))
+        else:
+            fp, _ = router_fingerprint(rd, fpat)
         if force or man.get(r, {}).get("fp") != fp:
             jobs.append((rd, r, fp))
     gone = [r for r in man if not r.startswith("_") and r not in names]
@@ -83,7 +102,8 @@ def extract(cfg, product, force=False):
     workers = int(cfg["general"]["workers"])
     t0 = time.time()
     with ProcessPoolExecutor(max_workers=workers) as ex:
-        futs = {ex.submit(_extract_router, kind, script, rd, os.path.join(cache, r + ".parquet"), bin_s):
+        futs = {ex.submit(_extract_router, kind, script, rd, os.path.join(cache, r + ".parquet"), bin_s,
+                          os.path.join(sdir, r) if sdir else ""):
                 (r, fp) for rd, r, fp in jobs}
         for i, fu in enumerate(as_completed(futs), 1):
             r, fp = futs[fu]
@@ -118,6 +138,84 @@ def extract(cfg, product, force=False):
     return True
 
 
+def _PS(cfg):
+    """The packet_store module of this project."""
+    import sys
+    script = script_path(cfg, PACKET_SCRIPT)
+    if os.path.dirname(script) not in sys.path:
+        sys.path.insert(0, os.path.dirname(script))
+    import packet_store
+    return packet_store
+
+
+def _convert_one(script, rdir, store_router):
+    import sys
+    if os.path.dirname(script) not in sys.path:
+        sys.path.insert(0, os.path.dirname(script))
+    import packet_store
+    return packet_store.convert_router(rdir, store_router)
+
+
+def convert_packets(cfg):
+    """[packets]: convert the closed log files not converted yet into the packet store (every file of a
+    router except its newest, which may still grow). Returns (ok, number of files converted)."""
+    sdir = store_dir(cfg)
+    script = script_path(cfg, PACKET_SCRIPT)
+    rdirs = router_dirs(cfg)
+    os.makedirs(sdir, exist_ok=True)
+    t0, ok = time.time(), True
+    tot = {"files": 0, "packets": 0, "conns": 0, "orphan": 0, "bad": 0}
+    with ProcessPoolExecutor(max_workers=int(cfg["general"]["workers"])) as ex:
+        futs = {ex.submit(_convert_one, script, rd, os.path.join(sdir, os.path.basename(rd))): rd for rd in rdirs}
+        for fu in as_completed(futs):
+            try:
+                r = fu.result()
+                for k in tot:
+                    tot[k] += r[k]
+            except Exception as e:
+                ok = False
+                log(f"prepare: packets: router {os.path.basename(futs[fu])} failed: {e}")
+    if tot["files"]:
+        log(f"prepare: packets: converted {tot['files']:,} log files of {len(rdirs)} routers — "
+            f"{tot['packets']:,} packets, {tot['conns']:,} connections "
+            f"(orphan packets {tot['orphan']:,}, bad lines {tot['bad']:,}) ({time.time() - t0:.0f}s)")
+    else:
+        log("prepare: packets: no closed log file to convert")
+    return ok, tot["files"]
+
+
+def store_fingerprint(cfg):
+    """What the data files are built from when the packet store is on (changes only when packets are added)."""
+    import hashlib
+    sdir, PS = store_dir(cfg), _PS(cfg)
+    h = hashlib.sha1()
+    for rd in router_dirs(cfg):
+        r = os.path.basename(rd)
+        h.update(f"{r}:{PS.store_fingerprint(os.path.join(sdir, r))}\n".encode())
+    return h.hexdigest()
+
+
+def do_delete_logs(cfg, a):
+    """'delete-logs': delete the log files already in the packet store (unchanged since, packets counted in
+    the store); the newest file of each router is always kept. --dry-run only lists them."""
+    sdir = store_dir(cfg)
+    if not sdir:
+        log("delete-logs: [packets] store_dir is not set — nothing is deleted"); return False
+    PS = _PS(cfg)
+    n, size = 0, 0
+    for rd in router_dirs(cfg):
+        files, why = PS.deletable(rd, os.path.join(sdir, os.path.basename(rd)))
+        if why and why != "not converted":
+            log(f"delete-logs: {os.path.basename(rd)}: {why}")
+        for f in files:
+            size += os.path.getsize(f)
+            n += 1
+            if not a.dry_run:
+                os.remove(f)
+    log(f"delete-logs: {'would delete' if a.dry_run else 'deleted'} {n:,} converted log files ({size / 1e9:.2f} GB)")
+    return True
+
+
 def run_prepare_step(cfg, step, run_dir):
     """A derived file made by a project script (e.g. series_to_windows). The script writes '{tmp}',
     which replaces 'output' only if the script succeeds."""
@@ -148,7 +246,10 @@ def do_prepare(cfg, a, state, run_dir, only):
                 f"choose from {', '.join(p['name'] for p in items)}")
             return False, False
     pick = (lambda name: name in only) if only else (lambda name: True)
-    needed = a.force or bool(only) or state.get("prepared_fp") != data_fp or any(
+    sdir = store_dir(cfg)
+    # the logs as they were at the last preparation (older states: prepared_fp, built from the logs)
+    logs_fp = state.get("logs_fp", state.get("prepared_fp"))
+    needed = a.force or bool(only) or logs_fp != data_fp or any(
         not os.path.exists(expand(p["output"], cfg)) for p in items)
     if not needed:
         log("prepare: no new logs since the last preparation — nothing to do (use --force to rebuild)")
@@ -160,6 +261,9 @@ def do_prepare(cfg, a, state, run_dir, only):
         return True, False
     ok, rewritten = True, {}
     try:
+        if sdir:
+            ok_c, _n = convert_packets(cfg)
+            ok &= ok_c
         for p in cfg["extract"]:
             if p.get("enabled", True) and pick(p["name"]):
                 rewritten[p["name"]] = extract(cfg, p, force=a.force)
@@ -175,7 +279,10 @@ def do_prepare(cfg, a, state, run_dir, only):
         log(f"prepare: FAILED: {e}")
         return False, any(rewritten.values())
     if ok and not only:                      # everything is now built from these logs
-        state["prepared_fp"] = data_fp
+        state["logs_fp"] = data_fp
+        # what the analyses see: with the packet store, the store (unchanged while only the newest,
+        # still open log file of a router grows, or when converted logs are deleted)
+        state["prepared_fp"] = store_fingerprint(cfg) if sdir else data_fp
         state["prepared_at"] = now_iso()
         state["prepared_info"] = {"n_log_files": n_files, "n_routers": len(router_dirs(cfg)),
                                   "data_until": state.get("last_download")}

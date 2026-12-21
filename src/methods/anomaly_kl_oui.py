@@ -25,7 +25,7 @@ Reuses the building blocks of anomaly_kl_mac.py (load_flows, Chronos, project,
 kl_contributions, permutation_null, cluster_regions, rank_regions, validate,
 method5_scores, normalize_oui, _is_local_oui, _bh, _reg_tag).
 
-OUTPUTS (results/anomaly_kl/<run>/)
+OUTPUTS (results/anomaly_kl_oui/<run>/[split<k>/])
     oui_pdfs/<OUI>.pdf    ONE PDF PER OUI: validation page, embedding maps (KL regions / Method 5 /
                           by router), router breakdown bars, then the plain TIME SERIES of the
                           chosen channel (default packet_count), ONE PANEL PER ROUTER, no markers
@@ -35,6 +35,9 @@ OUTPUTS (results/anomaly_kl/<run>/)
     scores_all.csv        every flow: OUI, router, set A/B, marked, D_i, region ...
     oui_router_heatmap.png  Method-5 marked fraction and KL-flagged fraction per OUI x router
     summary.txt
+
+--length-groups 30,120,480,1440 runs the study separately inside each group of similar flow
+duration (as anomaly_kl.py); --exclude-ports 443 leaves out HTTPS (TCP) / QUIC (UDP) flows.
 
 EXAMPLE
     python src/methods/anomaly_kl_oui.py --only <hash> --device cuda --bin 1min \
@@ -50,6 +53,7 @@ from collections import Counter, defaultdict
 import numpy as np
 import pandas as pd
 
+import anomaly_kl as AK                          # next to this file (length groups, port filter)
 import anomaly_kl_mac as K                       # next to this file
 from anomaly_kl_mac import _log
 
@@ -64,12 +68,15 @@ def _mac_type(o):
 # --------------------------------------------------------------------------- #
 # Grouping                                                                     #
 # --------------------------------------------------------------------------- #
-def group_flows(flows, args, rng):
+def group_flows(flows, args, rng, only=None):
     """-> {oui: {router: [flow idx]}} after dropping unusable / random-MAC flows,
-    --only-oui, --min-oui-flows, --min-routers and --max-oui-flows."""
+    --only-oui, --min-oui-flows, --min-routers and --max-oui-flows. only = set of flow indices
+    to consider (one length group), None = all flows."""
     by = defaultdict(lambda: defaultdict(list))
     n_miss = n_rand = 0
     for i, f in enumerate(flows):
+        if only is not None and i not in only:
+            continue
         o, r = f.get("oui"), f.get("router")
         if not o or r is None or str(r) == "":
             n_miss += 1
@@ -83,7 +90,7 @@ def group_flows(flows, args, rng):
                 if len(m) >= 12:
                     o = "RND_" + m[:12]
         by[o][str(r)].append(i)
-    _log(f"flows without OUI or router: {n_miss}/{len(flows)}; randomised MACs: {n_rand} "
+    _log(f"flows without OUI or router: {n_miss}/{len(flows) if only is None else len(only)}; randomised MACs: {n_rand} "
          f"({'dropped' if args.drop_random_mac else 'grouped by ' + args.random_group_by})")
     if args.only_oui:
         keep = {x.strip().upper() if x.strip().upper().startswith("RND_") else K.normalize_oui(x)
@@ -369,11 +376,14 @@ def make_out_dir(args, path, channels):
     if args.out_dir:
         d = args.out_dir
     else:
-        base = os.path.join(args.root, "results", "anomaly_kl")
+        base = os.path.join(args.root, "results", "anomaly_kl_oui")     # the dashboard's KL-OUI folder
         fname = os.path.splitext(os.path.basename(path))[0]
         tag = ("host_" + fname[len("host_"):][:4]) if fname.startswith("host_") else fname[:4]
-        stem = (f"{tag}_oui_f{len(channels)}_m{int(args.min_minutes)}_h{args.holdout}"
-                f"_reg-{K._reg_tag(args.reg, channels)}_seed{args.seed}")
+        stem = (f"{tag}_oui_f{len(channels)}_m{int(args.min_minutes)}"
+                + (f"_split{max(2, int(args.n_splits))}" if args.split_type == "random" else f"_h{args.holdout}")
+                + f"_reg-{K._reg_tag(args.reg, channels)}_seed{args.seed}"
+                + ("_len" if args.length_groups else "")
+                + ("_no" + "-".join(map(str, args.exclude_ports)) if args.exclude_ports else ""))
         os.makedirs(base, exist_ok=True)
         run = 1
         while os.path.exists(os.path.join(base, f"{stem}_run{run}")):
@@ -385,15 +395,31 @@ def make_out_dir(args, path, channels):
     return d
 
 
+LEN_FILES = ("scores_all.csv", "oui_summary.csv", "router_breakdown.csv", "regions_all.csv")
+
+
 def run(flows, channels, args, path):
     import matplotlib
     matplotlib.use("Agg")
 
     rng = np.random.default_rng(args.seed)
-    groups = group_flows(flows, args, rng)
-    if not groups:
+    # --length-groups: the per-OUI study runs separately inside each group of similar duration
+    lgroups = AK.length_groups(flows, args.length_groups, args.min_group_size, args.bin)
+    if lgroups is None:
+        parts = [(None, group_flows(flows, args, rng))]
+    else:
+        _log(f"length groups (min {args.min_group_size} flows each): " +
+             "; ".join(f"{g['label']}: {len(g['idx']):,}" for g in lgroups))
+        parts = [(g, group_flows(flows, args, rng, only=set(g["idx"].tolist()))) for g in lgroups]
+    parts = [(g, gr) for g, gr in parts if gr]
+    if not parts:
         print("no OUI passes the filters; lower --min-oui-flows / --min-routers."); return
-    ts_name = args.ts_channel or "packet_count"
+    groups = {}                                   # all analysed flows (for Method 5 + the embedding)
+    for _, gr in parts:
+        for o, d in gr.items():
+            for r, v in d.items():
+                groups.setdefault(o, {}).setdefault(r, []).extend(v)
+    ts_name = args.ts_channel or ("packet_count" if "packet_count" in channels else channels[0])
     if ts_name not in channels:
         print(f"--ts-channel '{ts_name}' is not in --channels {channels}"); return
     ci = channels.index(ts_name)
@@ -416,19 +442,23 @@ def run(flows, channels, args, path):
     del ch
 
     out_dir = make_out_dir(args, path, channels)
+    _write_run_config(out_dir, args, path, channels, len(need), parts)
     if args.split_type == "random":
         n_splits = max(2, int(args.n_splits))
+        perms = {}          # one permutation per pool, the SAME in every split -> true k-fold folds
         for k in range(n_splits):
             split_dir = os.path.join(out_dir, f"split{k+1}")
             _log(f"=== split {k+1}/{n_splits} -> {split_dir} ===")
             def assign(idx, o, k=k, ns=n_splits):
-                perm = rng.permutation(idx).tolist()
-                target = set(perm[k::ns])
+                key = (o, len(idx), int(idx[0]), int(idx[-1]))
+                if key not in perms:
+                    perms[key] = rng.permutation(idx).tolist()
+                target = set(perms[key][k::ns])
                 A = [i for i in idx if i in target]
                 B = [i for i in idx if i not in target]
                 return A, B, set()
-            _run_ouis(flows, channels, args, groups, emb, row, m5_score, assign,
-                      split_dir, rng, tag=f"split{k+1}/{n_splits} ")
+            _run_parts(parts, flows, channels, args, emb, row, m5_score, assign,
+                       split_dir, rng, tag=f"split{k+1}/{n_splits} ")
         _log(f"all {n_splits} splits done -> {out_dir}")
         return
 
@@ -442,8 +472,63 @@ def run(flows, channels, args, path):
         A = [i for i in idx if (i not in B0) or (i in marked)]
         B = [i for i in idx if (i in B0) and (i not in marked)]
         return A, B, marked
-    _run_ouis(flows, channels, args, groups, emb, row, m5_score, assign_method5,
-              out_dir, rng)
+    _run_parts(parts, flows, channels, args, emb, row, m5_score, assign_method5, out_dir, rng)
+
+
+def _write_run_config(out_dir, args, path, channels, n_flows, parts):
+    """run_config.json at the top of the run (the dashboard reads the data file, bin, minimum duration,
+    length groups and flow count from it)."""
+    import json
+    cfg = {k: (v if isinstance(v, (int, float, str, bool, type(None), list)) else str(v))
+           for k, v in vars(args).items()}
+    cfg.update({"method": "KL per OUI", "features_file": str(path), "channels": channels,
+                "n_flows": int(n_flows)})
+    if parts[0][0] is not None:
+        cfg["length_groups"] = [
+            {"group": f"group_{j + 1}", "label": g["label"], "min_minutes": g["lo"],
+             "max_minutes": None if np.isinf(g["hi"]) else g["hi"],
+             "n_flows": int(sum(len(v) for d in gr.values() for v in d.values())), "n_ouis": len(gr)}
+            for j, (g, gr) in enumerate(parts)]
+    else:
+        cfg["length_groups"] = []
+    with open(os.path.join(out_dir, "run_config.json"), "w") as fh:
+        json.dump(cfg, fh, indent=2, default=str)
+
+
+def _run_parts(parts, flows, channels, args, emb, row, m5_score, assign, out_dir, rng, tag=""):
+    """One split assignment over all length groups: without --length-groups the study writes straight
+    into out_dir; with it, each group goes to out_dir/group_<k>/ and the tables are combined in
+    out_dir with a 'length_group' column (so split<k>/scores_all.csv still holds every flow)."""
+    if parts[0][0] is None:
+        _run_ouis(flows, channels, args, parts[0][1], emb, row, m5_score, assign, out_dir, rng, tag=tag)
+        return
+    done, lines = [], []
+    for j, (g, groups) in enumerate(parts):
+        sub = f"group_{j + 1}"
+        _log(f"{tag}===== length group {j + 1}/{len(parts)}: {g['label']} =====")
+        _run_ouis(flows, channels, args, groups, emb, row, m5_score, assign,
+                  os.path.join(out_dir, sub), rng, tag=f"{tag}[{g['label']}] ")
+        if os.path.exists(os.path.join(out_dir, sub, "scores_all.csv")):
+            done.append((sub, g["label"]))
+            lines.append(f"  {g['label']}: {sub}/summary.txt")
+    for fn in LEN_FILES:
+        dfs = []
+        for sub, label in done:
+            f = os.path.join(out_dir, sub, fn)
+            try:
+                d = pd.read_csv(f, low_memory=False)
+            except (FileNotFoundError, pd.errors.EmptyDataError):
+                continue
+            d.insert(0, "length_group", label)
+            dfs.append(d)
+        (pd.concat(dfs, ignore_index=True) if dfs else pd.DataFrame()).to_csv(os.path.join(out_dir, fn),
+                                                                              index=False)
+    with open(os.path.join(out_dir, "summary.txt"), "w") as fh:
+        fh.write(f"PER-OUI anomaly study ({tag.strip() or 'method5'}) per length group\n")
+        fh.write(f"channels: {channels}\n")
+        fh.write(f"bin {args.bin} min-minutes {args.min_minutes} holdout {args.holdout} "
+                 f"split-type {args.split_type}\n")
+        fh.write("length groups (each analysed separately):\n" + "\n".join(lines) + "\n")
 
 
 def _run_ouis(flows, channels, args, groups, emb, row, m5_score, assign, out_dir, rng,
@@ -680,7 +765,8 @@ def main():
     ap.add_argument("--max-oui-flows", type=int, default=0,
                     help="randomly cap the flows of each OUI (0 = no cap)")
     # time-series pages (plain series, no markers)
-    ap.add_argument("--ts-channel", default=None, help="channel drawn (default packet_count)")
+    ap.add_argument("--ts-channel", default=None,
+                    help="channel drawn (default packet_count, or the first channel when it is not one of them)")
     ap.add_argument("--ts-mode", choices=["sum", "flows"], default="sum",
                     help="'sum' = summed channel per router (default); 'flows' = individual flows")
     ap.add_argument("--ts-max-flows", type=int, default=40, help="--ts-mode flows: flows per panel")
@@ -693,14 +779,27 @@ def main():
                         "(needs --mac-col)")
     ap.add_argument("--min-set-size", type=int, default=10,
                     help="minimum flows in both A and B to run the KL analysis (default 10)")
+    ap.add_argument("--length-groups", default="",
+                    help="run the per-OUI study separately inside groups of similar flow DURATION: edges in "
+                         "minutes, e.g. 30,120,480,1440 (as anomaly_kl.py). Results of each split are combined "
+                         "in split<k>/ with a length_group column (per-group details in split<k>/group_<j>/).")
+    ap.add_argument("--min-group-size", type=int, default=300,
+                    help="a length group with fewer flows is merged into its neighbour (default 300)")
+    ap.add_argument("--exclude-ports", default="",
+                    help="leave out every flow whose source or destination port is in this list, e.g. "
+                         "443 = HTTPS (TCP) and QUIC (UDP). Empty (default) = keep all flows.")
     ap.add_argument("--min-random-flows", type=int, default=20,
                 help="minimum flows of ONE randomized MAC to analyse it")
     args = ap.parse_args()
 
     K.MIN_CONTEXT_BINS = args.context_bins
+    try:
+        args.exclude_ports = AK.parse_ports(args.exclude_ports)
+    except ValueError as e:
+        print(e); return
     channels = [c.strip() for c in args.channels.split(",") if c.strip()]
-    if "packet_count" not in channels:
-        print("--channels must include packet_count"); return
+    if "packet_count" not in channels and args.split_type != "random":
+        print("--channels must include packet_count (Method 5); with --split-type random any channels work"); return
     if str(args.reg).lstrip("-").isdigit():
         args.reg = int(args.reg)
     elif args.reg in channels:
@@ -711,7 +810,9 @@ def main():
     bin_min = pd.Timedelta(pd.tseries.frequencies.to_offset(args.bin)).total_seconds() / 60.0
     eff = int(np.ceil(args.min_minutes / bin_min)) + 1 if args.min_minutes else args.min_bins
     need = args.holdout + args.context_bins
-    if eff < need:
+    if args.split_type == "random":
+        pass                                      # no Method-5 forecast -> holdout/context unused
+    elif eff < need:
         _log(f"WARNING: shortest kept flows have ~{eff} bins < holdout+context = {need}: they cannot "
              f"be forecast and are treated as NORMAL. Use --holdout <= {max(1, eff - args.context_bins)}.")
     else:
@@ -729,7 +830,8 @@ def main():
     flows = K.load_flows(path, channels, args.bin, args.min_bins, args.min_packets, "packet_count",
                          max_flows=args.max_flows, seed=args.seed, only_conns=only_conns,
                          min_minutes=args.min_minutes, oui_col=args.oui_col, mac_col=args.mac_col,
-                         router_col=args.router_col, router_regex=args.router_regex)
+                         router_col=args.router_col, router_regex=args.router_regex,
+                         exclude_ports=args.exclude_ports)
     _log(f"kept {len(flows)} flows")
     if len(flows) < 20:
         print("too few flows."); return

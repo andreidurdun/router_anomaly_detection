@@ -85,6 +85,10 @@ def run_label(run_dir):
         parts.append("flows ≥ " + (f"{mins / 60:g} h" if mins >= 60 else f"{mins:g} min"))
     if cfg.get("length_groups"):
         parts.append("by flow length")
+    if cfg.get("split_type") == "random":
+        parts.append(f"{cfg.get('n_splits') or 5} splits")
+    if cfg.get("exclude_ports"):
+        parts.append("without port " + ", ".join(str(p) for p in cfg["exclude_ports"]))
     n_fl = cfg.get("n_flows")
     if not n_fl and cfg.get("n_A") is not None and cfg.get("n_B") is not None:
         n_fl = int(cfg["n_A"]) + int(cfg["n_B"])

@@ -12,7 +12,7 @@ from .data import flow_meta_map, flow_row_index, load_flow_parquet
 from .settings import BUILD_TAG, DEF_FLOW_PARQUET, DOC_PDF, OUI_VENDOR_CSV, PIPELINE_STAMP
 from .theme import theme_picker
 from .vendors import HAVE_NETADDR
-from .views.flows import page_kde, page_kl
+from .views.flows import page_kde, page_kde_oui, page_kl
 from .views.forecasting import page_sliding
 from .views.kl_oui import page_kl_split
 from .views.windows import page_oui_router
@@ -25,6 +25,7 @@ FAMILIES = {
             "KL — distribution distance": (page_kl, "How different its traffic is from the normal baseline."),
             "KDE — density": (page_kde, "How far it sits from the crowd of normal connections."),
             "KL per device maker (OUI)": (page_kl_split, "KL computed separately for each device maker and data split."),
+            "KDE per device maker (OUI)": (page_kde_oui, "KDE computed separately for each device maker."),
         }},
     "② Device-maker traffic (windows)": {
         "q": "Did one device maker's traffic on a router change at some moment?",
@@ -40,7 +41,7 @@ FAMILIES = {
         }},
 }
 # pages that compare several flows side by side — the only ones where 'Overlay flows' means anything
-FLOW_COMPARE_PAGES = {page_kl, page_kde, page_kl_split}
+FLOW_COMPARE_PAGES = {page_kl, page_kde, page_kl_split, page_kde_oui}
 
 # let wide charts (the many-column grids rendered with show_scroll(fig, fit=False)) scroll sideways
 # instead of being squeezed into the page width; keep the Plotly zoom/pan toolbar always visible
@@ -53,12 +54,13 @@ PAGE_CSS = ("<style>"
 ABOUT = (
     "This app looks for **unusual network traffic** on home routers. The pages are grouped by the "
     "**question** they answer; each page has its own *How to read this page* panel at the top.\n\n"
-    "**① Connections (flows)** — one connection at a time. Three detectors, three identical pages: table of "
+    "**① Connections (flows)** — one connection at a time. Four detectors, four identical pages: table of "
     "possible anomalies → pick one → compare it with its closest normal flows → see where its score sits in "
     "the distribution.\n"
     "- *KL* — how different its traffic distribution is from the normal baseline.\n"
     "- *KDE* — how far it sits from the crowd (density).\n"
-    "- *KL per device maker* — KL computed separately for each device maker and split.\n\n"
+    "- *KL per device maker* — KL computed separately for each device maker and split.\n"
+    "- *KDE per device maker* — KDE computed separately for each device maker.\n\n"
     "**② Device-maker traffic (windows)** — one router × device maker × direction series, cut into time "
     "windows; shows the windows flagged by KDE (odd moment), KL (lasting change) or both (default).\n\n"
     "**③ Forecasting** — a model predicts each bin from its past (*context*) over the next bins (*horizon*); "

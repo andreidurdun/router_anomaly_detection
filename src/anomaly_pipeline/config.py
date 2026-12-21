@@ -49,6 +49,8 @@ def load_config(path):
     u.setdefault("ssh_options", [])
     u.setdefault("batch_mode", True)          # never wait for a password (needed when it runs on a schedule)
     u.setdefault("files_per_call", 100)
+    k = cfg.setdefault("packets", {})
+    k.setdefault("store_dir", "")             # packet store (extractors/packet_store.py); empty = data from the logs
     cfg.setdefault("extract", [])
     cfg.setdefault("prepare", [])
     cfg.setdefault("jobs", [])

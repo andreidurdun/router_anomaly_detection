@@ -182,6 +182,62 @@ def process_router(router_dir, router_name, out_path, bin_s):
 
 
 
+def process_store(store_router, router_name, out_path, bin_s):
+    """The same series as process_router(), computed from the router's PACKET STORE (packet_store.py)
+    instead of its logs, batch by batch. Returns (n_series, n_pkts, 0, 0)."""
+    import packet_store as PS                   # next to this file
+    binms = int(bin_s) * 1000
+    conns = PS.read_conns(store_router)
+    real = conns[conns["oui"].map(is_real_oui)]
+    oui_of = pd.Series(real["oui"].to_numpy(), index=real["uid"].to_numpy())
+    accs, spans, n_pkts = [], [], 0
+    for b in PS.iter_packets(store_router):
+        b = b[b["uid"].isin(oui_of.index)]
+        if b.empty:
+            continue
+        n_pkts += len(b)
+        bins = (b["ts_ms"].to_numpy(np.int64) // binms) * binms
+        g = pd.DataFrame({"uid": b["uid"].to_numpy(), "bin": bins,
+                          "d": np.where(b["dir"].to_numpy() == 1, "out", "in"),
+                          "pk": 1.0, "by": b["size"].to_numpy(np.float64)})
+        g["oui"] = oui_of.reindex(g["uid"].to_numpy()).to_numpy()
+        accs.append(g.groupby(["oui", "d", "bin"], sort=False)[["pk", "by"]].sum())
+        spans.append(g.groupby("uid")["bin"].agg(["min", "max"]))
+    if not accs:
+        return 0, 0, 0, 0
+    acc = pd.concat(accs).groupby(level=[0, 1, 2]).sum()
+    sp = pd.concat(spans).groupby(level=0).agg({"min": "min", "max": "max"})
+    MAX_SPAN_BINS = 100_000                             # same safety cap as process_router()
+    sp["max"] = np.minimum(sp["max"], sp["min"] + (MAX_SPAN_BINS - 1) * binms)
+    sp["oui"] = oui_of.reindex(sp.index).to_numpy()
+    rows = []
+    for (oui, d), grp in acc.groupby(level=[0, 1], sort=False):
+        bins = grp.index.get_level_values(2).to_numpy(np.int64)
+        b0, b1 = int(bins.min()), int(bins.max())
+        nb = (b1 - b0) // binms + 1
+        pk = np.zeros(nb, np.float32); by = np.zeros(nb, np.float32)
+        i = (bins - b0) // binms
+        pk[i] = grp["pk"].to_numpy(); by[i] = grp["by"].to_numpy()
+        # active connections per bin (first..last packet bin), via a difference array
+        s = sp[sp["oui"] == oui]
+        lo = np.clip((s["min"].to_numpy(np.int64) - b0) // binms, 0, None)
+        hi = np.clip((s["max"].to_numpy(np.int64) - b0) // binms, None, nb - 1)
+        ok = (s["max"].to_numpy(np.int64) >= b0) & (s["min"].to_numpy(np.int64) <= b1)
+        diff = np.zeros(nb + 1, np.float64)
+        np.add.at(diff, lo[ok], 1); np.add.at(diff, hi[ok] + 1, -1)
+        nc = np.cumsum(diff[:-1]).astype(np.float32)
+        rows.append({
+            "series_id": f"{router_name}|{oui}|{d}",
+            "router": router_name, "oui": oui, "direction": d,
+            "start": pd.Timestamp(b0, unit="ms"), "end": pd.Timestamp(b1, unit="ms"),
+            "n_bins": int(nb), "n_active_bins": int((pk > 0).sum()),
+            "packet_count": pk.tolist(), "bytes": by.tolist(), "n_conns": nc.tolist(),
+        })
+    if rows:
+        pq.write_table(pa.Table.from_pandas(pd.DataFrame(rows), preserve_index=False), out_path)
+    return len(rows), n_pkts, 0, 0
+
+
 def _work(t):
     rd, name, out_path, bin_s = t
     try:

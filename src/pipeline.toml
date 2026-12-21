@@ -27,6 +27,13 @@ python = "/root/.venv/bin/python"                  # the uv venv that has chrono
 [general]
 workers = 8           # routers extracted in parallel
 
+[packets]
+# The logs converted to packet-level parquet (one folder per router): 'prepare' converts every CLOSED log
+# file (all but the newest of each router) and builds the data files below from this store, so the
+# converted logs can be deleted with:  python pipeline.py delete-logs [--dry-run]
+# Empty = build the data files from the logs, as before.
+store_dir = "{root}/data/packets"
+
 # ---------------------------------------------------------------------------------------------
 # PREPARE — data files rebuilt when new logs arrive (only changed routers are re-extracted)
 # ---------------------------------------------------------------------------------------------
@@ -66,14 +73,19 @@ output = "{data}/oui_windows.parquet"
 #   KL / KDE use --length-groups: flows of similar duration (<30 min, 30 min-2 h, 2-8 h, 8-24 h,
 #                >=24 h; groups under 300 flows merged into a neighbour) are analysed separately, so a
 #                flow is not flagged only for being shorter or longer than the rest. Remove it to go back.
+#   KL / KL per OUI use --split-type random --n-splits 5: no Method-5 filter; the flows are split into
+#                5 random parts and each part is compared once with the other four.
+#   --exclude-ports 443 leaves out HTTPS (TCP) and QUIC (UDP) flows. Remove it to analyse them again.
+#   Channels (KL, KL per OUI, KDE): packet count, mean and std of the packet size, mean gap between
+#                packets — each per direction (fwd = sent by the device, bwd = received).
 # ---------------------------------------------------------------------------------------------
 [[jobs]]
 name = "kl_5min_10min"             # dashboard: KL · 5-minute data · flows ≥ 10 min
 script = "methods/anomaly_kl.py"
 args = ["--csv", "{data}/new_data_aggregated_5min.parquet", "--bin", "5min", "--min-bins", "2",
-        "--channels", "packet_count,fwd_mean_iat,fwd_mean_packet_size,bwd_mean_iat,bwd_mean_packet_size",
-        "--reg", "concat", "--anomaly-frac", "0.05", "--length-groups", "30,120,480,1440",
-        "--device", "auto", "--root", "{root}"]
+        "--channels", "fwd_packet_count,bwd_packet_count,fwd_mean_packet_size,bwd_mean_packet_size,fwd_std_packet_size,bwd_std_packet_size,fwd_mean_iat,bwd_mean_iat",
+        "--reg", "concat", "--split-type", "random", "--n-splits", "5", "--length-groups", "30,120,480,1440",
+        "--exclude-ports", "443", "--device", "auto", "--root", "{root}"]
 results = "{results}/anomaly_kl"
 needs = ["{data}/new_data_aggregated_5min.parquet"]
 enabled = true
@@ -85,9 +97,9 @@ timeout_hours = 12
 name = "kl_5min_1h"                # KL · 5-minute data · flows ≥ 1 h
 script = "methods/anomaly_kl.py"
 args = ["--csv", "{data}/new_data_aggregated_5min.parquet", "--bin", "5min", "--min-bins", "12",
-        "--channels", "packet_count,fwd_mean_iat,fwd_mean_packet_size,bwd_mean_iat,bwd_mean_packet_size",
-        "--reg", "concat", "--anomaly-frac", "0.05", "--length-groups", "30,120,480,1440",
-        "--device", "auto", "--root", "{root}"]
+        "--channels", "fwd_packet_count,bwd_packet_count,fwd_mean_packet_size,bwd_mean_packet_size,fwd_std_packet_size,bwd_std_packet_size,fwd_mean_iat,bwd_mean_iat",
+        "--reg", "concat", "--split-type", "random", "--n-splits", "5", "--length-groups", "30,120,480,1440",
+        "--exclude-ports", "443", "--device", "auto", "--root", "{root}"]
 results = "{results}/anomaly_kl"
 needs = ["{data}/new_data_aggregated_5min.parquet"]
 enabled = true
@@ -99,9 +111,9 @@ timeout_hours = 12
 name = "kl_1min_1h"                # KL · 1-minute data · flows ≥ 1 h
 script = "methods/anomaly_kl.py"
 args = ["--csv", "{data}/new_data_aggregated_60s.parquet", "--bin", "1min", "--min-bins", "60",
-        "--channels", "packet_count,fwd_mean_iat,fwd_mean_packet_size,bwd_mean_iat,bwd_mean_packet_size",
-        "--reg", "concat", "--anomaly-frac", "0.05", "--length-groups", "30,120,480,1440",
-        "--device", "auto", "--root", "{root}"]
+        "--channels", "fwd_packet_count,bwd_packet_count,fwd_mean_packet_size,bwd_mean_packet_size,fwd_std_packet_size,bwd_std_packet_size,fwd_mean_iat,bwd_mean_iat",
+        "--reg", "concat", "--split-type", "random", "--n-splits", "5", "--length-groups", "30,120,480,1440",
+        "--exclude-ports", "443", "--device", "auto", "--root", "{root}"]
 results = "{results}/anomaly_kl"
 needs = ["{data}/new_data_aggregated_60s.parquet"]
 enabled = true
@@ -112,9 +124,10 @@ timeout_hours = 12
 [[jobs]]
 name = "kde_5min"                  # KDE · 5-minute data
 script = "methods/kde_anomaly.py"
-args = ["--csv", "{data}/new_data_aggregated_5min.parquet", "--bin", "5min", "--reg", "packet_count",
+args = ["--csv", "{data}/new_data_aggregated_5min.parquet", "--bin", "5min", "--reg", "concat",
+        "--channels", "fwd_packet_count,bwd_packet_count,fwd_mean_packet_size,bwd_mean_packet_size,fwd_std_packet_size,bwd_std_packet_size,fwd_mean_iat,bwd_mean_iat",
         "--pca-dim", "16", "--anomaly-frac", "0.05", "--threshold", "gpd",
-        "--length-groups", "30,120,480,1440", "--device", "auto", "--root", "{root}"]
+        "--length-groups", "30,120,480,1440", "--exclude-ports", "443", "--device", "auto", "--root", "{root}"]
 results = "{results}/kde"
 needs = ["{data}/new_data_aggregated_5min.parquet"]
 enabled = true
@@ -125,11 +138,41 @@ timeout_hours = 8
 [[jobs]]
 name = "kde_1min"                  # KDE · 1-minute data
 script = "methods/kde_anomaly.py"
-args = ["--csv", "{data}/new_data_aggregated_60s.parquet", "--bin", "1min", "--reg", "packet_count",
+args = ["--csv", "{data}/new_data_aggregated_60s.parquet", "--bin", "1min", "--reg", "concat",
+        "--channels", "fwd_packet_count,bwd_packet_count,fwd_mean_packet_size,bwd_mean_packet_size,fwd_std_packet_size,bwd_std_packet_size,fwd_mean_iat,bwd_mean_iat",
         "--pca-dim", "16", "--anomaly-frac", "0.05", "--threshold", "gpd",
-        "--length-groups", "30,120,480,1440", "--device", "auto", "--root", "{root}"]
+        "--length-groups", "30,120,480,1440", "--exclude-ports", "443", "--device", "auto", "--root", "{root}"]
 results = "{results}/kde"
 needs = ["{data}/new_data_aggregated_60s.parquet"]
+enabled = true
+every_hours = 24
+keep = 3
+timeout_hours = 8
+
+[[jobs]]
+name = "kl_oui_5min_10min"         # KL per device maker (OUI) · 5-minute data · flows ≥ 10 min
+script = "methods/anomaly_kl_oui.py"
+args = ["--csv", "{data}/new_data_aggregated_5min.parquet", "--bin", "5min", "--min-bins", "2", "--min-minutes", "10",
+        "--channels", "fwd_packet_count,bwd_packet_count,fwd_mean_packet_size,bwd_mean_packet_size,fwd_std_packet_size,bwd_std_packet_size,fwd_mean_iat,bwd_mean_iat",
+        "--reg", "concat", "--split-type", "random", "--n-splits", "5", "--length-groups", "30,120,480,1440",
+        "--exclude-ports", "443", "--router-col", "conn_id", "--router-regex", "^([^_]+)_",
+        "--device", "auto", "--root", "{root}"]
+results = "{results}/anomaly_kl_oui"
+needs = ["{data}/new_data_aggregated_5min.parquet"]
+enabled = true
+every_hours = 24
+keep = 3
+timeout_hours = 24
+
+[[jobs]]
+name = "kde_oui_5min"              # KDE per device maker (OUI) · 5-minute data
+script = "methods/kde_anomaly.py"
+args = ["--csv", "{data}/new_data_aggregated_5min.parquet", "--bin", "5min", "--reg", "concat",
+        "--channels", "fwd_packet_count,bwd_packet_count,fwd_mean_packet_size,bwd_mean_packet_size,fwd_std_packet_size,bwd_std_packet_size,fwd_mean_iat,bwd_mean_iat",
+        "--pca-dim", "16", "--anomaly-frac", "0.05", "--threshold", "gpd", "--per-oui", "--min-oui-flows", "50",
+        "--length-groups", "30,120,480,1440", "--exclude-ports", "443", "--device", "auto", "--root", "{root}"]
+results = "{results}/kde_oui"
+needs = ["{data}/new_data_aggregated_5min.parquet"]
 enabled = true
 every_hours = 24
 keep = 3

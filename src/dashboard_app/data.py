@@ -114,6 +114,7 @@ def load_flow_parquet(path):
     # less I/O + RAM, no change to anything shown. Falls back to all columns if the schema can't be read.
     want = ["conn_id", "datetime", "packet_count", "fwd_packet_count", "bwd_packet_count",
             "fwd_mean_packet_size", "bwd_mean_packet_size", "fwd_mean_iat", "bwd_mean_iat",
+            "fwd_std_packet_size", "bwd_std_packet_size", "fwd_max_iat", "bwd_max_iat",
             "protocol", "src_port", "dst_port"]
     try:
         import pyarrow.parquet as pq

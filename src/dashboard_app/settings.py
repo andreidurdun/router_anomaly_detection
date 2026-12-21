@@ -5,7 +5,7 @@ with $ANOMALY_ROOT (no code edit needed).
 """
 import os
 
-BUILD_TAG = "2026-12-18b"   # bump each delivery so you can confirm the running app is the new code
+BUILD_TAG = "2026-12-21b"   # bump each delivery so you can confirm the running app is the new code
 
 # ----------------------------------------------------------------------------
 # Project paths
@@ -17,6 +17,7 @@ RESULTS_DIR = os.path.join(PROJECT_ROOT, "results")
 DEF_KL_RUNS = os.path.join(RESULTS_DIR, "anomaly_kl")          # anomaly_kl.py
 DEF_KDE_RUNS = os.path.join(RESULTS_DIR, "kde")                # kde_anomaly.py
 DEF_SPLIT_RUNS = os.path.join(RESULTS_DIR, "anomaly_kl_oui")   # anomaly_kl_oui.py (each run has split*/scores_all.csv)
+DEF_KDE_OUI_RUNS = os.path.join(RESULTS_DIR, "kde_oui")        # kde_anomaly.py --per-oui
 DEF_OUI_RUNS = os.path.join(RESULTS_DIR, "oui_router")         # oui_router_anomaly.py
 DEF_SLIDING_RUNS = os.path.join(RESULTS_DIR, "sliding")        # forecast_sliding_anomaly.py
 

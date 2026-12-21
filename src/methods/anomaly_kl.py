@@ -29,6 +29,11 @@ the paper. We:
 The interval filter (step 3) provides the "ground truth"; the KL method (steps
 4-7) is the method under test. Agreement between the two is the result.
 
+With --split-type random (no filter) steps 2-3 are replaced by --n-splits random
+folds (default 5): each fold in turn is A, the other folds are B, so every flow is
+scored once (as anomaly_kl_oui.py --split-type random). Results per fold in
+split<k>/, combined at the top of the run folder with a 'split' column.
+
 USAGE
     python src/methods/anomaly_kl.py --only 2eadb48f --device cuda \
         --min-bins 48 --min-packets 15 --ref-frac 0.8 \
@@ -82,7 +87,7 @@ def _log(msg):
 # Data loading: one padded series per flow, plus real-bin / packet counts     #
 # --------------------------------------------------------------------------- #
 def load_flows(path, channels, bin_freq, min_bins, min_packets, pkt_col, max_flows=0, seed=0,
-               only_conns=None, min_minutes=0):
+               only_conns=None, min_minutes=0, exclude_ports=()):
     """Return a list of dicts {cid, frame[T,C], n_real, span, n_pkts} for flows
     passing the filters (SPAN >= min_bins AND packets >= min_packets).
     FAST: eligibility is decided with a single vectorised groupby BEFORE any
@@ -108,6 +113,7 @@ def load_flows(path, channels, bin_freq, min_bins, min_packets, pkt_col, max_flo
     need = list(dict.fromkeys(need + meta_cols))
     df = pd.read_parquet(path, columns=[c for c in need if c]) if is_pq \
         else pd.read_csv(path, usecols=[c for c in need if c])
+    df = drop_port_flows(df, exclude_ports)
     df["datetime"] = pd.to_datetime(df["datetime"])
     delta = pd.Timedelta(pd.tseries.frequencies.to_offset(bin_freq))
     # --- cheap vectorised eligibility (no padding) ---
@@ -682,7 +688,8 @@ def _filter_cache_key(args, path, channels):
         args.holdout, args.band_lo, args.band_hi, args.norm_thr,
         getattr(args, "max_flows", 0),
         args.filter_method, getattr(args, "lof_neighbors", 20)]
-        + ([args._group_key] if getattr(args, "_group_key", "") else []))   # one length group
+        + ([args._group_key] if getattr(args, "_group_key", "") else [])     # one length group
+        + ([f"no{args.exclude_ports}"] if getattr(args, "exclude_ports", None) else []))
     return hashlib.md5(key.encode()).hexdigest()
 
 
@@ -723,7 +730,7 @@ def check_holdout(args):
     than holdout + MIN_CONTEXT_BINS cannot be forecast: they are treated as NORMAL by the
     filter (score 0, never marked) and stay in the analysis. Only logs what will happen;
     returns True (kept for the callers)."""
-    if getattr(args, "filter_method", "method5") != "method5":
+    if getattr(args, "filter_method", "method5") != "method5" or getattr(args, "split_type", "filter") == "random":
         return True
     need = args.holdout + MIN_CONTEXT_BINS
     if args.min_bins < need:
@@ -750,6 +757,33 @@ def parse_sig_alphas(text, perms=20):
         _log(f"note: sig-alpha {low} < smallest attainable p {pmin:.3f} with {perms} permutations "
              f"-> always 0 regions (raise --perms to use them)")
     return vals
+
+
+def parse_ports(text):
+    """'443' / '443,8443' -> [443, 8443] (--exclude-ports)."""
+    import re
+    try:
+        return sorted({int(x) for x in re.split(r"[,; ]+", str(text or "").strip()) if x})
+    except ValueError:
+        raise ValueError(f"invalid --exclude-ports {text!r}: give port numbers, e.g. 443")
+
+
+def drop_port_flows(df, ports):
+    """--exclude-ports: drop every flow (conn_id) whose source or destination port is in `ports`,
+    e.g. 443 = HTTPS (TCP) and QUIC (UDP). Applied before any other filter."""
+    if not ports:
+        return df
+    cols = [c for c in ("src_port", "dst_port") if c in df.columns]
+    if not cols:
+        _log(f"WARNING: the features file has no port columns -> --exclude-ports {ports} ignored")
+        return df
+    m = np.zeros(len(df), dtype=bool)
+    for c in cols:
+        m |= pd.to_numeric(df[c], errors="coerce").isin(ports).to_numpy()
+    bad = pd.unique(df["conn_id"].to_numpy()[m])
+    n_all = df["conn_id"].nunique()
+    _log(f"--exclude-ports {','.join(map(str, ports))}: dropped {len(bad):,} / {n_all:,} flows")
+    return df[~df["conn_id"].isin(set(bad))]
 
 
 # --------------------------------------------------------------------------- #
@@ -811,10 +845,10 @@ GROUP_FILES = ("scores.csv", "anomalous_flows.csv", "region_summary.csv", "neare
                "regions.csv", "nearest_normal.csv")
 
 
-def merge_group_outputs(base_out, done, files=GROUP_FILES):
+def merge_group_outputs(base_out, done, files=GROUP_FILES, col="length_group"):
     """Combine the per-length-group results (sub-folders of base_out) into ONE run folder, so the
-    run reads like an ordinary run: each table gets a 'length_group' column and region_id is
-    renumbered so that it stays unique across groups (-1 stays -1)."""
+    run reads like an ordinary run: each table gets a 'length_group' column (or `col`, e.g. 'split')
+    and region_id is renumbered so that it stays unique across groups (-1 stays -1)."""
     offsets, off = {}, 0
     for sub, label in done:
         offsets[sub] = off
@@ -844,7 +878,9 @@ def merge_group_outputs(base_out, done, files=GROUP_FILES):
             if "region_id" in d.columns:
                 r = pd.to_numeric(d["region_id"], errors="coerce")
                 d["region_id"] = r.where(r < 0, r + offsets[sub]).astype("Int64")
-            d.insert(0, "length_group", label)
+            if col in d.columns:
+                d = d.drop(columns=[col])
+            d.insert(0, col, label)
             parts.append(d)
         if parts:
             pd.concat(parts, ignore_index=True).to_csv(os.path.join(base_out, fn), index=False)
@@ -852,9 +888,9 @@ def merge_group_outputs(base_out, done, files=GROUP_FILES):
             shutil.copyfile(first, os.path.join(base_out, fn))     # (same as an ungrouped run)
 
 
-def write_group_config(base_out, done, groups_info, sums=(), overrides=None):
+def write_group_config(base_out, done, groups_info, sums=(), overrides=None, key="length_groups"):
     """Top-level run_config.json of a length-grouped run: the first group's settings, the counts in
-    `sums` added over the groups, and one entry per group in 'length_groups'."""
+    `sums` added over the groups, and one entry per group in 'length_groups' (or `key`)."""
     import json
     cfg = {}
     for sub, _ in done:
@@ -874,7 +910,7 @@ def write_group_config(base_out, done, groups_info, sums=(), overrides=None):
     cfg = {k: v for k, v in cfg.items() if not str(k).startswith("_")}
     cfg.update(overrides or {})
     cfg["out_dir"] = base_out
-    cfg["length_groups"] = groups_info
+    cfg[key] = groups_info
     with open(os.path.join(base_out, "run_config.json"), "w") as fh:
         json.dump(cfg, fh, indent=2, default=str)
     return cfg
@@ -913,6 +949,16 @@ def main():
                          "forecast intervals, default) or 'lof' (Local Outlier Factor on "
                          "per-flow aggregate statistics -- density-based, independent of the "
                          "REG embedding, and much faster).")
+    ap.add_argument("--split-type", choices=["filter", "random"], default="filter",
+                    help="'filter' (default): one random A/B split (--ref-frac) and the flows marked by "
+                         "--filter-method are moved to A. 'random': NO filter -- the flows are split into "
+                         "--n-splits random folds and the analysis runs once per fold (fold = A, the other "
+                         "folds = B), as anomaly_kl_oui.py --split-type random. Every flow is in A exactly "
+                         "once, so the folds together score every flow; per-fold details in split<k>/, "
+                         "combined at the top of the run folder with a 'split' column. Chronos is used "
+                         "only for the embedding.")
+    ap.add_argument("--n-splits", type=int, default=5,
+                    help="number of folds for --split-type random (default 5)")
     ap.add_argument("--lof-neighbors", type=int, default=20,
                     help="k for LOF (--filter-method lof); default 20")
     ap.add_argument("--band-bins", type=int, default=1, help="(unused with score mode; kept for compat)")
@@ -988,6 +1034,9 @@ def main():
                          "Empty (default) = one analysis over all flows, as before.")
     ap.add_argument("--min-group-size", type=int, default=300,
                     help="a length group with fewer flows is merged into its neighbour (default 300)")
+    ap.add_argument("--exclude-ports", default="",
+                    help="leave out every flow whose source or destination port is in this list, e.g. "
+                         "443 = HTTPS (TCP) and QUIC (UDP). Empty (default) = keep all flows.")
     ap.add_argument("--short-group-filter", choices=["lof", "method5"], default="lof",
                     help="filter for a length group whose median flow is too short for Method 5 "
                          "(< holdout + %d bins, so the forecast filter could mark nothing): 'lof' "
@@ -996,6 +1045,7 @@ def main():
     channels = [c.strip() for c in args.channels.split(",") if c.strip()]
     try:
         args.sweep_sig_alphas = parse_sig_alphas(args.sweep_sig_alphas, args.perms)
+        args.exclude_ports = parse_ports(args.exclude_ports)
         if not check_holdout(args):
             return
     except ValueError as e:
@@ -1041,7 +1091,8 @@ def main():
         _log(f"--only-conns: {len(only_conns)} conn_ids from {args.only_conns}")
     flows = load_flows(path, channels, args.bin, args.min_bins, args.min_packets, pkt_col,
                        max_flows=args.max_flows, seed=args.seed,
-                       only_conns=only_conns, min_minutes=args.min_minutes)
+                       only_conns=only_conns, min_minutes=args.min_minutes,
+                       exclude_ports=args.exclude_ports)
     _kept_by = (f"duration >= {args.min_minutes} min" if args.min_minutes else
                 f"span >= {args.min_bins} bins") + f" & >= {args.min_packets} pkts"
     _log(f"kept {len(flows)} flows ({_kept_by})")
@@ -1076,7 +1127,8 @@ def run_length_groups(flows, groups, args, channels, path):
         gargs = copy.copy(args)
         gargs._group_key = f"{g['label']}|{len(gflows)}"
         med_span = float(np.median([f["span"] for f in gflows]))
-        if (args.filter_method == "method5" and args.short_group_filter == "lof" and med_span < need):
+        if (args.split_type == "filter" and args.filter_method == "method5"
+                and args.short_group_filter == "lof" and med_span < need):
             gargs.filter_method = "lof"
             _log(f"[{g['label']}] median flow is {med_span:g} bins < {need} needed by Method 5 -> LOF filter")
         _log(f"===== length group {k + 1}/{len(groups)}: {g['label']} ({len(gflows):,} flows) =====")
@@ -1094,14 +1146,16 @@ def run_length_groups(flows, groups, args, channels, path):
             n_sig = len(pd.read_csv(fa, usecols=[0]))
         info.append({"group": sub, "label": g["label"], "min_minutes": g["lo"],
                      "max_minutes": None if np.isinf(g["hi"]) else g["hi"], "n_flows": len(gflows),
-                     "filter_method": gargs.filter_method, "n_flagged": n_sig})
-        lines.append(f"  {g['label']}: {len(gflows):,} flows, filter {gargs.filter_method}, "
+                     "filter_method": _filter_name(gargs), "n_flagged": n_sig})
+        lines.append(f"  {g['label']}: {len(gflows):,} flows, {_filter_name(gargs)}, "
                      f"{n_sig:,} flows in significant regions  ({sub}/)")
     if not done:
         shutil.rmtree(base_out, ignore_errors=True)
         print("no length group could be analysed."); return
     merge_group_outputs(base_out, done)
-    write_group_config(base_out, done, info, sums=("n_A", "n_B", "n_regions", "n_significant_regions"),
+    write_group_config(base_out, done, info,
+                       sums=("n_A", "n_B", "n_regions", "n_significant_regions")
+                       + (("n_flows",) if args.split_type == "random" else ()),
                        overrides={"filter_method": args.filter_method})       # per group: in length_groups
     with open(os.path.join(base_out, "summary.txt"), "w") as fh:
         fh.write(f"features: {path}\nchannels: {channels}\n")
@@ -1114,6 +1168,8 @@ def run_length_groups(flows, groups, args, channels, path):
 def _run_pool(flows, args, channels, path, ch=None, out_dir=None):
     """Split -> filter -> embed -> KL analysis of ONE pool of flows (all flows, or one length
     group). Returns the results folder, or None if the pool is too small."""
+    if getattr(args, "split_type", "filter") == "random" and not args.null_test:
+        return _run_pool_kfold(flows, args, channels, path, ch=ch, out_dir=out_dir)
     # 80/20 split
     rng = np.random.default_rng(args.seed)
     order = rng.permutation(len(flows))
@@ -1276,6 +1332,69 @@ def _run_pool(flows, args, channels, path, ch=None, out_dir=None):
     return base_out
 
 
+def _filter_name(args):
+    """How A/B were formed, for the summaries: '5 random splits', 'filter method5', 'filter lof'."""
+    if getattr(args, "split_type", "filter") == "random":
+        return f"{max(2, int(args.n_splits))} random splits"
+    return f"filter {args.filter_method}"
+
+
+def _run_pool_kfold(flows, args, channels, path, ch=None, out_dir=None):
+    """--split-type random: no filter. The pool is split into --n-splits random folds; each fold in
+    turn is A (target) and the other folds are B (reference), as anomaly_kl_oui.py --split-type random.
+    Every flow is in A exactly once, so together the folds score every flow. Each fold is written to
+    split<k>/ and the tables are combined at the top of the folder with a 'split' column (region_id
+    renumbered to stay unique). Flows are embedded once. Returns the folder, or None if too small."""
+    import shutil
+    n_splits = max(2, int(args.n_splits))
+    if len(flows) < 10 * n_splits:
+        print(f"too few flows ({len(flows)}) for {n_splits} splits of >= 10 flows."); return None
+    rng = np.random.default_rng(args.seed)
+    fold = np.empty(len(flows), dtype=int)
+    fold[rng.permutation(len(flows))] = np.arange(len(flows)) % n_splits
+    ch = ch or Chronos(device=args.device)
+    _log(f"RANDOM split: {n_splits} folds of ~{len(flows) // n_splits:,} flows, no filter; "
+         f"embedding {len(flows):,} flows (reg={_reg_tag(args.reg, channels)}) ...")
+    emb = ch.embed([f["frame"] for f in flows], channels, args.embed_batch,
+                   cap=args.embed_cap, reg_mode=args.reg)
+    base_out = out_dir or _make_out_dir(args, path, flows, channels)
+    os.makedirs(base_out, exist_ok=True)
+    done, info = [], []
+    for k in range(n_splits):
+        ia, ib = np.flatnonzero(fold == k), np.flatnonzero(fold != k)
+        A = [dict(flows[i], marked=False, anom_score=float("nan"), out_per_ch=[0] * len(channels))
+             for i in ia]
+        B = [dict(flows[i], marked=False) for i in ib]
+        sub = f"split{k + 1}"
+        sdir = os.path.join(base_out, sub)
+        os.makedirs(sdir, exist_ok=True)
+        _log(f"=== split {k + 1}/{n_splits}: A={len(A):,} B={len(B):,} -> {sub}/ ===")
+        analyze_and_write(emb[ia], emb[ib], sdir, A=A, B=B, movedA=[],
+                          marked=np.zeros(len(A), dtype=bool), anom_score=np.full(len(A), np.nan),
+                          channels=channels, flows=flows, setA=A, setB=B, args=args, path=path,
+                          rng=np.random.default_rng(args.seed + 1000 + k),
+                          tag=f"split {k + 1}/{n_splits}, reg={_reg_tag(args.reg, channels)}")
+        n_sig = 0
+        fa = os.path.join(sdir, "anomalous_flows.csv")
+        if os.path.exists(fa):
+            n_sig = len(pd.read_csv(fa, usecols=[0]))
+        done.append((sub, sub))
+        info.append({"split": sub, "n_A": len(A), "n_B": len(B), "n_flagged": n_sig})
+    merge_group_outputs(base_out, done, col="split")
+    write_group_config(base_out, done, info, sums=("n_A", "n_regions", "n_significant_regions"),
+                       overrides={"n_flows": len(flows), "split_type": "random", "n_splits": n_splits},
+                       key="splits")
+    with open(os.path.join(base_out, "summary.txt"), "w") as fh:
+        fh.write(f"features: {path}\nchannels: {channels}\n")
+        fh.write(f"kept flows: {len(flows)}\n")
+        fh.write(f"{n_splits} random splits (no filter): each split is A once, the other splits are B; "
+                 "details in split<k>/summary.txt\n")
+        fh.write("\n".join(f"  {r['split']}: A={r['n_A']:,} B={r['n_B']:,}, {r['n_flagged']:,} flows in "
+                           "significant regions" for r in info) + "\n")
+    _log(f"{n_splits} splits combined -> {base_out}")
+    return base_out
+
+
 def _reg_tag(reg, channels):
     """Human-readable name of the reg mode for filenames/logs: a channel index ->
     that channel's name; 'target' -> the first channel's name; else the keyword."""
@@ -1299,10 +1418,12 @@ def _make_out_dir(args, path, flows, channels):
         else:
             tag = fname[:4]
         stem = (f"{tag}_f{len(channels)}"
-                f"_b{args.min_bins}_p{args.min_packets}_ref{int(args.ref_frac*100)}"
-                f"_af{int(args.anomaly_frac*100)}_filt-{args.filter_method}"
-                f"_reg-{_reg_tag(args.reg, channels)}_seed{args.seed}"
-                + ("_len" if getattr(args, "length_groups", "") else ""))
+                f"_b{args.min_bins}_p{args.min_packets}"
+                + (f"_split{max(2, int(args.n_splits))}" if getattr(args, "split_type", "filter") == "random"
+                   else f"_ref{int(args.ref_frac*100)}_af{int(args.anomaly_frac*100)}_filt-{args.filter_method}")
+                + f"_reg-{_reg_tag(args.reg, channels)}_seed{args.seed}"
+                + ("_len" if getattr(args, "length_groups", "") else "")
+                + ("_no" + "-".join(map(str, args.exclude_ports)) if getattr(args, "exclude_ports", None) else ""))
         os.makedirs(base, exist_ok=True)
         run = 1
         while os.path.exists(os.path.join(base, f"{stem}_run{run}")):
@@ -1373,8 +1494,9 @@ def analyze_and_write(embA, embB, out_dir, A, B, movedA, marked, anom_score,
     _make_plots(out_dir, D, marked, XA, survivors, sig_anomaly, region, sig_ids)
     _plot_excluded(out_dir, movedA, channels, args.holdout, args.band_lo, args.band_hi)
     _plot_clustering(out_dir, XA, D, survivors, region, marked, sig_ids, reg_df,
-                     filter_name={"method5": "Chronos + Method 5", "lof": "LOF"}.get(
-                         args.filter_method, args.filter_method))
+                     filter_name=("random split, no filter" if getattr(args, "split_type", "filter") == "random"
+                                  else {"method5": "Chronos + Method 5", "lof": "LOF"}.get(
+                                      args.filter_method, args.filter_method)))
     # anomaly report: regions map, anomalous_flows.csv, one PDF per significant region
     # with ALL its flows, + label-free validation artefacts (see anomaly_report.py)
     import anomaly_report          # next to this file (the script's folder is on sys.path)

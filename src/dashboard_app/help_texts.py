@@ -36,6 +36,13 @@ HELP = {
         "above the **normal flows of the same device maker and split** that came closest to the threshold "
         "(**blue**). Below, the distribution of `D_i` shows how far above the threshold it is."
     ),
+    "kde_oui": (
+        "**What this page shows.** The KDE density score, computed **separately for each device maker (OUI)** "
+        "(and, in runs analysed by flow length, for each length group): a flow is flagged when it sits far from "
+        "the other flows **of the same kind of device**.\n\n"
+        "**How to read it.** Same layout as the other flow pages: pick a possible anomaly (**red**) and compare it "
+        "with its nearest normal flows of the same device maker (**blue**)."
+    ),
     "sliding": (
         "**What this page shows.** A **forecasting** detector: a time-series model predicts what each bin *should* be "
         "from its recent history, and a bin is flagged when the **actual** value is far from the **forecast** / "
@@ -93,6 +100,7 @@ def flow_features_help():
             "- **packet_count** — packets per time bin (how busy the flow is).\n"
             "- **mean_packet_size** — average packet size in the bin, in bytes (small+frequent vs large+rare).\n"
             "- **mean_iat** — mean inter-arrival time between packets, in seconds (spacing / burstiness).\n"
+            "- **std_packet_size** — how much the packet sizes vary inside the bin (0 = all packets the same size).\n"
             "- **fwd_… / bwd_…** — the same split by direction (forward = client→server, backward = server→client).\n\n"
             "Compare the **red** (possible-anomaly) flow against the **blue** normal flows next to it: a real "
             "anomaly looks different in shape or level from the normal ones.")

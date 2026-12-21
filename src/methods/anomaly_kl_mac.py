@@ -157,7 +157,7 @@ def method5_scores(ch, flows, idxs, channels, args):
 # --------------------------------------------------------------------------- #
 def load_flows(path, channels, bin_freq, min_bins, min_packets, pkt_col, max_flows=0, seed=0,
                only_conns=None, min_minutes=None, oui_col=None, mac_col=None,
-               router_col=None, router_regex=None):
+               router_col=None, router_regex=None, exclude_ports=()):
     """Return a list of dicts {cid, frame[T,C], n_real, span, n_pkts} for flows
     passing the filters (SPAN >= min_bins AND packets >= min_packets).
     FAST: eligibility is decided with a single vectorised groupby BEFORE any
@@ -181,6 +181,8 @@ def load_flows(path, channels, bin_freq, min_bins, min_packets, pkt_col, max_flo
     df = pd.read_parquet(path, columns=need) if str(path).endswith(".parquet") \
         else pd.read_csv(path, usecols=need)
         
+    import anomaly_kl
+    df = anomaly_kl.drop_port_flows(df, exclude_ports)
     df["datetime"] = pd.to_datetime(df["datetime"])
     
     # Compute derived 'total_' features exactly like anomaly_set_difference.py

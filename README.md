@@ -29,10 +29,11 @@ src/                            = /mnt/anomaly_detection/src on the server
     config.py                   reads pipeline.toml / laptop.toml
     download.py                 1. download new / grown logs from the log server
     push.py                     send the logs to the server over ssh (laptop)
-    prepare.py                  2. rebuild the data parquets (only changed routers)
+    prepare.py                  2. convert closed logs to packet parquets, rebuild the data parquets
     detect.py                   3. run the analyses that are due, keep the newest runs
     cli.py, common.py           command line, lock, logging, dashboard stamp
   extractors/                   logs -> data parquets
+    packet_store.py                 logs -> packet parquets (data/packets/), so the logs can be deleted
     new_data_feature_extractor.py   per-flow features (5-min and 1-min bins)
     oui_series_extractor.py         router × device maker × direction series
     series_to_windows.py            series -> fixed windows
@@ -40,6 +41,7 @@ src/                            = /mnt/anomaly_detection/src on the server
   methods/                      the detectors (each writes one run folder under results/)
     anomaly_kl.py (+ anomaly_report.py)   KL                  -> results/anomaly_kl/
     kde_anomaly.py (+ kde_density.py)     KDE                 -> results/kde/
+                                          --per-oui: KDE per device maker -> results/kde_oui/
     anomaly_kl_oui.py (+ anomaly_kl_mac.py) KL per device maker -> results/anomaly_kl_oui/
     oui_router_anomaly.py                 device-maker windows -> results/oui_router/
     forecast_sliding_anomaly.py           forecasting         -> results/sliding/
@@ -51,7 +53,7 @@ requirements-analysis.txt       pipeline / analysis packages (server only)
 ```
 
 On the server the project folder is `/mnt/anomaly_detection` (`ANOMALY_ROOT`), with `src/`,
-`data/parquet/`, `results/` and the pipeline's bookkeeping in `.pipeline/`.
+`data/parquet/`, `data/packets/`, `results/` and the pipeline's bookkeeping in `.pipeline/`.
 
 ## Commands
 
@@ -61,6 +63,7 @@ Server:
 cd /mnt/anomaly_detection/src
 python pipeline.py                     # download + prepare + detect (what the timer runs)
 python pipeline.py prepare | detect    # one step;  --only NAME, --force, --dry-run, --list
+python pipeline.py delete-logs --dry-run   # list the logs already saved in data/packets; without --dry-run deletes them
 deploy/run_dashboard.sh                # or the dashboard service
 ```
 

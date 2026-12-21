@@ -10,11 +10,11 @@ import streamlit as st
 from plotly.subplots import make_subplots
 
 from ..charts import fmt_dur, fragment, pretty, render_score_distribution, show, show_scroll, sync_x
-from ..data import (config_channels, fast_read_csv, flag_mask, flow_meta_map, get_flow_frames, map_unique,
+from ..data import (as_bool, config_channels, fast_read_csv, flag_mask, flow_meta_map, get_flow_frames, map_unique,
                     read_config, read_csv_cached, resolve_flow_parquet, resolve_parquet)
 from ..help_texts import REGION_HELP, color_legend, flow_features_help, page_help
 from ..runs import pick_run, run_rule_default
-from ..settings import DATA_DIR, DEF_KDE_RUNS, DEF_KL_RUNS, DEFAULT_N_NORMALS, DEFAULT_PICK, NO_RUN_MSG
+from ..settings import DEF_KDE_OUI_RUNS, DATA_DIR, DEF_KDE_RUNS, DEF_KL_RUNS, DEFAULT_N_NORMALS, DEFAULT_PICK, NO_RUN_MSG
 from ..theme import FONT, TH
 from ..vendors import add_vendor_col, oui_label, oui_vendor
 
@@ -299,7 +299,7 @@ def flow_pick_labels(a, score_col, score_label):
             if "oui" in a.columns else pd.Series("", index=a.index))
     def col(c):
         return a[c].astype(str).where(a[c].notna(), "") if c in a.columns else pd.Series("", index=a.index)
-    out = (a["conn_id"].str[:28] + " | " + score_label + "=" + sv.map(lambda v: f"{v:.3g}") + " | " + vend.astype(str)
+    out = (a["conn_id"].str[:28] + " | " + score_label + "=" + sv.map(lambda v: f"{v:.3g}").astype(str) + " | " + vend.astype(str)
            + " | " + col("protocol") + " " + col("src_port") + "→" + col("dst_port") + " " + col("service"))
     return out.str.rstrip()
 
@@ -307,13 +307,16 @@ def flow_pick_labels(a, score_col, score_label):
 def flow_page_metrics(all_df, adf):
     """The same four headline numbers on every flow page."""
     c = st.columns(4)
-    c[0].metric("Flows analysed", f"{len(all_df):,}")
+    # distinct flows (KL per device maker lists a flow once per split)
+    c[0].metric("Flows analysed", f"{all_df['conn_id'].nunique() if 'conn_id' in all_df.columns else len(all_df):,}")
     c[1].metric("Possible anomalies", f"{len(adf):,}")
     n_reg = int(adf.loc[pd.to_numeric(adf.get("region_id", pd.Series(-1, index=adf.index)),
                                       errors="coerce").fillna(-1) >= 0, "region_id"].nunique()) \
         if "region_id" in adf.columns else 0
     c[2].metric("Groups of similar flows", f"{n_reg:,}")
     c[3].metric("Device makers flagged", f"{adf['oui'].nunique():,}" if "oui" in adf.columns else "—")
+    if adf.empty:
+        st.info("No flow was flagged as a possible anomaly in this analysis.")
 
 
 def flow_anomaly_table(adf, region_help=None):
@@ -465,6 +468,9 @@ def flow_page_data(run, flow_parquet, score_col, score_label):
     anomdf = read_csv_cached(os.path.join(run, "anomalous_flows.csv"))
     adf = prep_flow_df(anomdf, flow_parquet) if not anomdf.empty else None
     if adf is None or adf.empty:
+        if "D_i" in all_df.columns and "sig_anomaly" in all_df.columns:
+            # KL without anomalous_flows.csv (no significant region): flagged = in a significant region only
+            all_df["_flag"] = map_unique(all_df["sig_anomaly"], as_bool).astype(bool).to_numpy()
         adf = all_df[all_df["_flag"]].copy()
     # make sure the score + device maker are on the anomaly rows (anomalous_flows.csv may lack them)
     for col in (score_col, "oui", "region_id", "length_group"):
@@ -483,12 +489,14 @@ def flow_page_data(run, flow_parquet, score_col, score_label):
 # ----------------------------------------------------------------------------
 # The pages
 # ----------------------------------------------------------------------------
-def page_flow_experiment(title, subtitle, default_runs, score_col, score_label, nearest_kind):
+def page_flow_experiment(title, subtitle, default_runs, score_col, score_label, nearest_kind, page_key=None,
+                         help_key=None):
+    page_key = page_key or nearest_kind
     st.title(title)
     st.caption(subtitle)
-    page_help("kl_flows" if nearest_kind == "kl" else "kde_flows")
+    page_help(help_key or ("kl_flows" if nearest_kind == "kl" else "kde_flows"))
     color_legend("flows")
-    run = pick_run(default_runs, nearest_kind)
+    run = pick_run(default_runs, page_key)
     if run is None:
         st.warning(NO_RUN_MSG); return
 
@@ -512,6 +520,13 @@ def page_flow_experiment(title, subtitle, default_runs, score_col, score_label, 
         st.caption("Flows of similar duration were analysed separately, each against its own baseline: "
                    + "; ".join(f"**{g.get('label')}** {int(g.get('n_flows') or 0):,} flows" for g in lgroups)
                    + ". The **length_group** column shows each flow's group.")
+    if cfg.get("split_type") == "random":
+        st.caption(f"No filter: the flows were split at random into **{cfg.get('n_splits') or 5} parts**; each part "
+                   "was compared once with the other parts, so every flow was scored once. The **split** column "
+                   "shows each flow's part.")
+    if cfg.get("exclude_ports"):
+        st.caption("Flows on port " + ", ".join(str(p) for p in cfg["exclude_ports"])
+                   + " (HTTPS / QUIC) were left out of this analysis.")
     flow_anomaly_table(adf, REGION_HELP.get(nearest_kind))
     rsum = read_csv_cached(os.path.join(run, "region_summary.csv"))
     if not rsum.empty:
@@ -535,11 +550,38 @@ def page_flow_experiment(title, subtitle, default_runs, score_col, score_label, 
         m = all_df["length_group"].astype(str) == str(row.get("length_group"))
         return all_df.loc[m, score_col], all_df.loc[m, "_flag"]
 
-    scopes = {}
-    if "length_group" in all_df.columns and "length_group" in adf.columns:
-        scopes["same length group"] = scope_len       # first: scores are comparable only within a group
+    def scope_cols(cols):
+        def fn(row):
+            m = pd.Series(True, index=all_df.index)
+            for c in cols:
+                m &= all_df[c].astype(str) == str(row.get(c))
+            return all_df.loc[m, score_col], all_df.loc[m, "_flag"]
+        return fn
+
+    def _has(c):
+        return c in all_df.columns and c in adf.columns
+
+    scopes, first_help = {}, ""
+    # first: the pool the flow's score was computed in (scores are comparable only within it)
+    if _has("oui_group"):                          # KDE per device maker
+        cols = ["oui_group"] + (["length_group"] if _has("length_group") else [])
+        name = "same device maker" + (" · length group" if len(cols) > 1 else "")
+        scopes[name] = scope_cols(cols)
+        first_help = (f"**{name}** — only the flows this flow's density was computed against (the fairest "
+                      "comparison).  \n")
+    elif _has("split"):                             # KL with random splits
+        cols = (["length_group"] if _has("length_group") else []) + ["split"]
+        name = ("same length group · split" if len(cols) > 1 else "same split")
+        scopes[name] = scope_cols(cols)
+        first_help = (f"**{name}** — only the flows scored together with the selected flow, against the same "
+                      "baseline (the fairest comparison).  \n")
+    if _has("length_group") and not _has("oui_group"):
+        scopes["same length group"] = scope_len
+        if not first_help:
+            first_help = ("**same length group** — only flows of similar duration, analysed together with the "
+                          "selected flow (the fairest comparison).  \n")
     scopes["all flows in this run"] = scope_all
-    if "oui" in all_df.columns:
+    if "oui" in all_df.columns and "same device maker" not in scopes:
         scopes["same device maker (OUI)"] = scope_oui
     flow_compare_section(
         adf=adf, all_df=all_df, score_col=score_col, score_label=score_label,
@@ -547,10 +589,12 @@ def page_flow_experiment(title, subtitle, default_runs, score_col, score_label, 
         normals_note=("nearest normal flows saved by the run" if nearest_kind == "kde"
                       else "nearest reference flows of its region, saved by the run"),
         dist_scopes=scopes, flow_parquet=flow_parquet, bin_freq=bin_freq,
-        all_ch=config_channels(cfg, ("packet_count",)), key=f"{nearest_kind}_",
-        default_id=run_rule_default(run, nearest_kind) or DEFAULT_PICK.get(nearest_kind),
-        dist_help=(("**same length group** — only flows of similar duration, analysed together with the "
-                    "selected flow (the fairest comparison).  \n" if "same length group" in scopes else "")
+        all_ch=config_channels(cfg, ("packet_count",)), key=f"{page_key}_",
+        default_id=run_rule_default(run, page_key) or DEFAULT_PICK.get(page_key),
+        dist_help=(first_help
+                   + ("**same length group** — only flows of similar duration.  \n"
+                      if "same length group" in scopes and not first_help.startswith("**same length group**")
+                      else "")
                    + "**all flows in this run** — every scored flow.  \n"
                    "**same device maker (OUI)** — only flows of the same device maker as the selected flow."))
 
@@ -569,3 +613,12 @@ def page_kde():
         "Whole connections that sit far from the bulk of normal traffic (kde_anomaly.py). "
         "Pick a possible anomaly to compare it against its closest normal flows.",
         DEF_KDE_RUNS, "neg_log_density", "−log density", nearest_kind="kde")
+
+
+def page_kde_oui():
+    page_flow_experiment(
+        "Flows · KDE per device maker (OUI)",
+        "Whole connections that sit far from the other connections of the same device maker (kde_anomaly.py "
+        "--per-oui). Pick a possible anomaly to compare it against its closest normal flows.",
+        DEF_KDE_OUI_RUNS, "neg_log_density", "−log density", nearest_kind="kde", page_key="kdeoui",
+        help_key="kde_oui")

@@ -1,2 +1,7 @@
 data/
 results/
+__pycache__/
+*.pyc
+.pipeline/
+.dashboard_cache/
+.pipeline_stamp

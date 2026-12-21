@@ -1,0 +1,187 @@
+# pipeline.toml — settings for pipeline.py
+# Placeholders usable in any path/argument: {root} {data} {results} {src} {logs} {python}
+
+[server]
+# the folder that lists one sub-folder per router, each with flows_<ms>.log files
+url = "http://c2-blade6.ghostrhq.bitdefender.biz:8080/flows/"
+router_pattern = '^[0-9a-fA-F]{12,}$'    # which sub-folders are routers
+file_pattern = '^flows_\d+\.log$'        # which files are logs
+recheck_last = 2      # first sync only: re-check the newest N files of each router (afterwards the pipeline remembers which files may still grow)
+workers = 16          # parallel requests to the server (lower it if the server struggles)
+timeout_s = 60            # max silence (s) while checking a size or downloading a file
+listing_timeout_s = 300   # max silence (s) while the server builds a folder listing (big folders are slow)
+assume_complete_hours = 2   # files younger than this are re-checked every run (they may still grow); older ones get one last check
+retries = 3
+# if the server ever asks for a password (HTTP basic auth):
+# username = "me"
+# password_env = "FLOWS_SERVER_PASSWORD"   # the password is read from this environment variable
+
+[paths]
+project_root = "/mnt/anomaly_detection"            # the folder the dashboard reads (ANOMALY_ROOT)
+src_dir = "{root}/src"                              # where pipeline.py is; the scripts below are relative to it
+logs_dir = "/mnt/new-router-data"                   # local copy of the server's logs (one folder per router)
+data_dir = "{root}/data/parquet"
+results_dir = "{root}/results"
+python = "/root/.venv/bin/python"                  # the uv venv that has chronos / torch / pyarrow
+
+[general]
+workers = 8           # routers extracted in parallel
+
+# ---------------------------------------------------------------------------------------------
+# PREPARE — data files rebuilt when new logs arrive (only changed routers are re-extracted)
+# ---------------------------------------------------------------------------------------------
+[[extract]]
+name = "flows_5min"
+kind = "flows"                     # extractors/new_data_feature_extractor.py
+bin_seconds = 300
+output = "{data}/new_data_aggregated_5min.parquet"
+
+[[extract]]
+name = "flows_1min"
+kind = "flows"
+bin_seconds = 60
+output = "{data}/new_data_aggregated_60s.parquet"
+
+[[extract]]
+name = "oui_series_5min"
+kind = "oui_series"                # extractors/oui_series_extractor.py
+bin_seconds = 300
+output = "{data}/oui_series.parquet"
+
+[[prepare]]
+name = "oui_windows"
+after = "oui_series_5min"          # rebuilt when that file changes
+script = "extractors/series_to_windows.py"
+args = ["{data}/oui_series.parquet", "--window", "48", "--bin-seconds", "300", "-o", "{tmp}"]
+output = "{data}/oui_windows.parquet"
+
+# ---------------------------------------------------------------------------------------------
+# ANALYSES — run in this order, one at a time (they share the GPU).
+#   enabled      false = never run automatically (still runnable with --only NAME)
+#   every_hours  at most once per this many hours, even if new data comes every hour
+#   keep         how many of its runs made by the pipeline to keep (older ones are deleted;
+#                runs you made by hand are never touched). 0 = keep all.
+#   needs        files that must exist, otherwise the analysis is skipped
+#   timeout_hours  killed after this long
+#   KL / KDE use --length-groups: flows of similar duration (<30 min, 30 min-2 h, 2-8 h, 8-24 h,
+#                >=24 h; groups under 300 flows merged into a neighbour) are analysed separately, so a
+#                flow is not flagged only for being shorter or longer than the rest. Remove it to go back.
+# ---------------------------------------------------------------------------------------------
+[[jobs]]
+name = "kl_5min_10min"             # dashboard: KL · 5-minute data · flows ≥ 10 min
+script = "methods/anomaly_kl.py"
+args = ["--csv", "{data}/new_data_aggregated_5min.parquet", "--bin", "5min", "--min-bins", "2",
+        "--channels", "packet_count,fwd_mean_iat,fwd_mean_packet_size,bwd_mean_iat,bwd_mean_packet_size",
+        "--reg", "concat", "--anomaly-frac", "0.05", "--length-groups", "30,120,480,1440",
+        "--device", "auto", "--root", "{root}"]
+results = "{results}/anomaly_kl"
+needs = ["{data}/new_data_aggregated_5min.parquet"]
+enabled = true
+every_hours = 24
+keep = 3
+timeout_hours = 12
+
+[[jobs]]
+name = "kl_5min_1h"                # KL · 5-minute data · flows ≥ 1 h
+script = "methods/anomaly_kl.py"
+args = ["--csv", "{data}/new_data_aggregated_5min.parquet", "--bin", "5min", "--min-bins", "12",
+        "--channels", "packet_count,fwd_mean_iat,fwd_mean_packet_size,bwd_mean_iat,bwd_mean_packet_size",
+        "--reg", "concat", "--anomaly-frac", "0.05", "--length-groups", "30,120,480,1440",
+        "--device", "auto", "--root", "{root}"]
+results = "{results}/anomaly_kl"
+needs = ["{data}/new_data_aggregated_5min.parquet"]
+enabled = true
+every_hours = 24
+keep = 3
+timeout_hours = 12
+
+[[jobs]]
+name = "kl_1min_1h"                # KL · 1-minute data · flows ≥ 1 h
+script = "methods/anomaly_kl.py"
+args = ["--csv", "{data}/new_data_aggregated_60s.parquet", "--bin", "1min", "--min-bins", "60",
+        "--channels", "packet_count,fwd_mean_iat,fwd_mean_packet_size,bwd_mean_iat,bwd_mean_packet_size",
+        "--reg", "concat", "--anomaly-frac", "0.05", "--length-groups", "30,120,480,1440",
+        "--device", "auto", "--root", "{root}"]
+results = "{results}/anomaly_kl"
+needs = ["{data}/new_data_aggregated_60s.parquet"]
+enabled = true
+every_hours = 24
+keep = 3
+timeout_hours = 12
+
+[[jobs]]
+name = "kde_5min"                  # KDE · 5-minute data
+script = "methods/kde_anomaly.py"
+args = ["--csv", "{data}/new_data_aggregated_5min.parquet", "--bin", "5min", "--reg", "packet_count",
+        "--pca-dim", "16", "--anomaly-frac", "0.05", "--threshold", "gpd",
+        "--length-groups", "30,120,480,1440", "--device", "auto", "--root", "{root}"]
+results = "{results}/kde"
+needs = ["{data}/new_data_aggregated_5min.parquet"]
+enabled = true
+every_hours = 24
+keep = 3
+timeout_hours = 8
+
+[[jobs]]
+name = "kde_1min"                  # KDE · 1-minute data
+script = "methods/kde_anomaly.py"
+args = ["--csv", "{data}/new_data_aggregated_60s.parquet", "--bin", "1min", "--reg", "packet_count",
+        "--pca-dim", "16", "--anomaly-frac", "0.05", "--threshold", "gpd",
+        "--length-groups", "30,120,480,1440", "--device", "auto", "--root", "{root}"]
+results = "{results}/kde"
+needs = ["{data}/new_data_aggregated_60s.parquet"]
+enabled = true
+every_hours = 24
+keep = 3
+timeout_hours = 8
+
+[[jobs]]
+name = "device_maker_windows"      # Device-maker traffic (windows) · KDE / KL
+script = "methods/oui_router_anomaly.py"
+args = ["--windows", "{data}/oui_windows.parquet", "--reg", "concat", "--pca-dim", "16",
+        "--group-size", "8", "--min-windows", "16", "--kde-frac", "0.1", "--kl-frac", "0.1",
+        "--device", "auto", "--root", "{root}"]
+results = "{results}/oui_router"
+needs = ["{data}/oui_windows.parquet"]
+enabled = true
+every_hours = 24
+keep = 3
+timeout_hours = 8
+
+# Forecasting is the slowest (one Chronos forecast per window of every long series): off by
+# default. Turn on the ones you want; each one REPLACES its previous results (same folder).
+[[jobs]]
+name = "forecast_flow_5min"
+script = "methods/forecast_sliding_anomaly.py"
+args = ["--data", "{data}/new_data_aggregated_5min.parquet", "--mode", "flow", "--context", "48",
+        "--horizon", "6", "--bin-seconds", "300", "--device", "auto", "--out-dir", "{results}/sliding"]
+results = "{results}/sliding"
+needs = ["{data}/new_data_aggregated_5min.parquet"]
+enabled = false
+every_hours = 168
+keep = 0
+timeout_hours = 24
+
+[[jobs]]
+name = "forecast_flow_1min"
+script = "methods/forecast_sliding_anomaly.py"
+args = ["--data", "{data}/new_data_aggregated_60s.parquet", "--mode", "flow", "--context", "128",
+        "--horizon", "12", "--bin-seconds", "60", "--device", "auto", "--out-dir", "{results}/sliding"]
+results = "{results}/sliding"
+needs = ["{data}/new_data_aggregated_60s.parquet"]
+enabled = false
+every_hours = 168
+keep = 0
+timeout_hours = 24
+
+[[jobs]]
+name = "forecast_oui_router_5min"
+script = "methods/forecast_sliding_anomaly.py"
+args = ["--data", "{data}/oui_series.parquet", "--mode", "oui-router", "--context", "48",
+        "--horizon", "6", "--bin-seconds", "300", "--device", "auto", "--out-dir", "{results}/sliding"]
+results = "{results}/sliding"
+needs = ["{data}/oui_series.parquet"]
+enabled = false
+every_hours = 168
+keep = 0
+timeout_hours = 24

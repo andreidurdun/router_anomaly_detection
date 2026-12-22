@@ -46,6 +46,7 @@ import pyarrow.parquet as pq
 
 FILE_RE = re.compile(r"^flows_\d+\.log$")
 FLUSH_PACKETS = 4_000_000          # packets per row group while converting (bounds memory)
+INT32_MAX, INT64_MAX = 2**31 - 1, 2**63 - 1
 PKT_SCHEMA = pa.schema([("uid", pa.int64()), ("ts_ms", pa.int64()), ("size", pa.int32()), ("dir", pa.int8())])
 CONN_COLS = ["uid", "conn_id", "start_ms", "oui", "is_iot", "conn_direction", "protocol", "src_port", "dst_port"]
 
@@ -169,24 +170,32 @@ def convert_router(router_dir, store_router, include_open=False):
                             if c is None:
                                 orphan += 1
                                 continue
-                            c[2] += int(p[2])
-                            buf_u.append(c[0]); buf_t.append(c[2]); buf_s.append(int(p[3]))
-                            buf_d.append(1 if p[4].strip() == "out" else 0)
+                            # parse the whole line first: a damaged line (cut, or glued to the next one)
+                            # is skipped without touching the buffers or the connection's clock
+                            ts, size, d = c[2] + int(p[2]), int(p[3]), (1 if p[4].strip() == "out" else 0)
+                            if not (0 <= size <= INT32_MAX and -INT64_MAX <= ts <= INT64_MAX):
+                                bad += 1
+                                continue
+                            c[2] = ts
+                            buf_u.append(c[0]); buf_t.append(ts); buf_s.append(size); buf_d.append(d)
                             n_file += 1
-                            if len(buf_u) >= FLUSH_PACKETS:
-                                flush()
                         elif tag_ == "new_conn":
                             start = int(p[2])
+                            rest = (p[3], p[4], p[5], p[6].lower(), _toint(p[7]), _toint(p[8]))
+                            if not -INT64_MAX <= start <= INT64_MAX:
+                                bad += 1
+                                continue
                             uid = next_uid; next_uid += 1
                             open_c[p[1]] = [uid, start, start]
-                            conns.append((uid, f"{rid}_{uid}_{start}", start, p[3], p[4], p[5], p[6].lower(),
-                                          _toint(p[7]), _toint(p[8])))
+                            conns.append((uid, f"{rid}_{uid}_{start}", start) + rest)
                         elif tag_ == "ech":
                             c = open_c.get(p[1])
                             if c is not None:
                                 ech.append(c[0])
                     except (IndexError, ValueError):
                         bad += 1
+                    if len(buf_u) >= FLUSH_PACKETS:      # outside the try: a write error stops the router
+                        flush()
             n_pk += n_file
             file_rows.append({"name": os.path.basename(fp), "size": size0, "packets": n_file})
         flush()

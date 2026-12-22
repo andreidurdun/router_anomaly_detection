@@ -5,7 +5,7 @@ with $ANOMALY_ROOT (no code edit needed).
 """
 import os
 
-BUILD_TAG = "2026-12-21b"   # bump each delivery so you can confirm the running app is the new code
+BUILD_TAG = "2026-12-22a"   # bump each delivery so you can confirm the running app is the new code
 
 # ----------------------------------------------------------------------------
 # Project paths

@@ -27,6 +27,12 @@ python = "/root/.venv/bin/python"                  # the uv venv that has chrono
 [general]
 workers = 8           # routers extracted in parallel
 
+[data]
+# connections with one of these ports (source or destination) are left out of the data files that
+# 'prepare' builds (flows and device-maker series): 80 = HTTP, 443 = HTTPS and QUIC. The logs and the
+# packet store keep them. Changing it rebuilds every data file at the next 'prepare'. [] = keep them all.
+exclude_ports = [80, 443]
+
 [packets]
 # The logs converted to packet-level parquet (one folder per router): 'prepare' converts every CLOSED log
 # file (all but the newest of each router) and builds the data files below from this store, so the

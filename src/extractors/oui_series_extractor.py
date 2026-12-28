@@ -74,9 +74,18 @@ def _log_files(rd):
     return sorted(glob.glob(os.path.join(rd, "flows_*.log")))
 
 
-def process_router(router_dir, router_name, out_path, bin_s):
+def _port(x):
+    try:
+        return int(x)
+    except ValueError:
+        return -1
+
+
+def process_router(router_dir, router_name, out_path, bin_s, exclude_ports=()):
     """Stream one router, aggregate per (oui, direction, bin), cut into windows, write a
-    parquet part. Memory is O(active oui*bins), never O(packets)."""
+    parquet part. Memory is O(active oui*bins), never O(packets).
+    exclude_ports: connections with this source or destination port are left out."""
+    excl = set(exclude_ports or ())
     # per (oui, dir, bin): [packets, bytes]
     acc = defaultdict(lambda: [0, 0.0])
     # a connection is ACTIVE from its first packet's bin to its last packet's bin,
@@ -103,7 +112,8 @@ def process_router(router_dir, router_name, out_path, bin_s):
                     if p[0] == "new_conn":
                         _finalise(p[1])                    # a reused id ends the previous conn
                         oui = p[3]
-                        if not is_real_oui(oui):
+                        if not is_real_oui(oui) or (excl and len(p) > 8 and
+                                                    (_port(p[7]) in excl or _port(p[8]) in excl)):
                             active[p[1]] = None
                             conn_span[p[1]] = [oui, None, None]
                             continue
@@ -182,14 +192,18 @@ def process_router(router_dir, router_name, out_path, bin_s):
 
 
 
-def process_store(store_router, router_name, out_path, bin_s):
+def process_store(store_router, router_name, out_path, bin_s, exclude_ports=()):
     """The same series as process_router(), computed from the router's PACKET STORE (packet_store.py)
     instead of its logs, batch by batch. Returns (n_series, n_pkts, 0, 0)."""
     import packet_store as PS                   # next to this file
     binms = int(bin_s) * 1000
     cp = PS._parts(store_router, "conns")             # only the two columns needed (a router can have ~20M)
-    conns = (pd.concat([pd.read_parquet(p, columns=["uid", "oui"]) for p in cp], ignore_index=True)
-             if cp else pd.DataFrame(columns=["uid", "oui"]))
+    cols = ["uid", "oui"] + (["src_port", "dst_port"] if exclude_ports else [])
+    conns = (pd.concat([pd.read_parquet(p, columns=cols) for p in cp], ignore_index=True)
+             if cp else pd.DataFrame(columns=cols))
+    if exclude_ports:                                 # connections on these ports are left out
+        ex = list(exclude_ports)
+        conns = conns[~(conns["src_port"].isin(ex) | conns["dst_port"].isin(ex))][["uid", "oui"]]
     ok = {o: is_real_oui(o) for o in conns["oui"].unique()}
     real = conns[conns["oui"].map(ok).astype(bool)]
     oui_of = pd.Series(real["oui"].to_numpy(), index=real["uid"].to_numpy())

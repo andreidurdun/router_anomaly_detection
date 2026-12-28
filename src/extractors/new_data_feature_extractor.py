@@ -75,9 +75,12 @@ def _log_files(router_dir):
     return sorted(glob.glob(os.path.join(router_dir, "flows_*.log")))
 
 
-def process_router(router_dir, router_id, out_path, router_name=None, bin_s=DEFAULT_BIN_S):
+def process_router(router_dir, router_id, out_path, router_name=None, bin_s=DEFAULT_BIN_S, exclude_ports=()):
     """Stream the router's logs, aggregate per (conn, bin, dir) on the fly, write one
-    parquet part. Returns (n_conns, n_pkts, n_rows, orphan, bad)."""
+    parquet part. Returns (n_conns, n_pkts, n_rows, orphan, bad).
+    exclude_ports: connections with this source or destination port are left out (they keep their
+    number, so the conn_id of every other connection stays the same)."""
+    excl = set(exclude_ports or ())
     # per-connection metadata (small: one entry per connection)
     meta = {}                 # uid -> dict(start_ms, oui, is_iot, proto, sport, dport, direction, ech, last_ts_by_dir)
     local2uid = {}            # current local_id -> uid (reset semantics via start ts)
@@ -98,6 +101,9 @@ def process_router(router_dir, router_id, out_path, router_name=None, bin_s=DEFA
                         # new_conn,id,unix_ms,oui,is_iot,direction,proto,sport,dport
                         lid = p[1]; start = int(p[2])
                         uid = uid_seq; uid_seq += 1
+                        if excl and (_toint(p[7]) in excl or _toint(p[8]) in excl):
+                            local2uid[lid] = -1          # left out: its packets are skipped
+                            continue
                         local2uid[lid] = uid
                         meta[uid] = {
                             "start": start, "oui": p[3], "is_iot": p[4],
@@ -109,6 +115,8 @@ def process_router(router_dir, router_id, out_path, router_name=None, bin_s=DEFA
                         uid = local2uid.get(p[1])
                         if uid is None:
                             orphan += 1
+                            continue
+                        if uid < 0:
                             continue
                         m = meta[uid]
                         rel = int(p[2]); size = int(p[3])
@@ -138,7 +146,7 @@ def process_router(router_dir, router_id, out_path, router_name=None, bin_s=DEFA
                         n_pkts += 1
                     elif tag == "ech":
                         uid = local2uid.get(p[1])
-                        if uid is not None:
+                        if uid is not None and uid >= 0:
                             meta[uid]["ech"] = 1
                 except (IndexError, ValueError):
                     bad += 1
@@ -274,11 +282,12 @@ def _store_aggregate(batches, binms):
     return a.reset_index(), n_pkts
 
 
-def process_store(store_router, router_id, out_path, router_name=None, bin_s=DEFAULT_BIN_S):
+def process_store(store_router, router_id, out_path, router_name=None, bin_s=DEFAULT_BIN_S, exclude_ports=()):
     """The same per-(connection, bin) features as process_router(), computed from the router's PACKET
     STORE (packet_store.py) instead of its logs. Streams the packets batch by batch (the gap to the
     previous packet of a connection+direction is carried across batches). A big router is first split
     on disk into chunks of connections (uid % n_chunks), done one at a time, so memory stays bounded.
+    exclude_ports: connections with this source or destination port are left out.
     Returns (n_conns, n_pkts, n_rows, 0, 0)."""
     import shutil
     import tempfile
@@ -327,6 +336,10 @@ def process_store(store_router, router_id, out_path, router_name=None, bin_s=DEF
             for col in OUT_COLS:
                 if col not in df.columns:
                     df[col] = 0
+            if exclude_ports:
+                ex = list(exclude_ports)
+                df = df[~(pd.to_numeric(df["src_port"], errors="coerce").isin(ex) |
+                          pd.to_numeric(df["dst_port"], errors="coerce").isin(ex))]
             t = pa.Table.from_pandas(df[OUT_COLS], preserve_index=False)
             del df
             if writer is None:

@@ -40,6 +40,8 @@ USAGE — everything, or one step at a time
   python pipeline.py push --force --config laptop.toml   # send every local log file again
   python pipeline.py push --mark-sent --config laptop.toml   # after copying the logs by hand (tar):
                                                               # record them as sent, send nothing
+  With [push] exclude_ports set (e.g. [80, 443]), the copies sent leave out the connections on those
+  ports (their new_conn, pkt and ech lines); the local logs stay complete.
   python pipeline.py --list               # data files + analyses, and when each was last built / run
 
   With [packets] store_dir set, 'prepare' first converts the closed log files (all but the newest of
@@ -53,6 +55,7 @@ import gzip
 import hashlib
 import html.parser
 import importlib.util
+import io
 import json
 import os
 import re
@@ -224,6 +227,8 @@ def load_config(path):
     u.setdefault("ssh_options", [])
     u.setdefault("batch_mode", True)          # never wait for a password (needed when it runs on a schedule)
     u.setdefault("files_per_call", 100)
+    u.setdefault("exclude_ports", [])         # connections on these ports are left out of what is sent
+    cfg.setdefault("data", {}).setdefault("exclude_ports", [])   # connections left out of the data files
     k = cfg.setdefault("packets", {})
     k.setdefault("store_dir", "")             # packet store (extractors/packet_store.py); empty = data from the logs
     cfg.setdefault("extract", [])
@@ -523,6 +528,150 @@ def sent_path(cfg):
     return os.path.join(cfg["paths"]["state_dir"], "push_sent.json")
 
 
+class PortFilter:
+    """push.exclude_ports: the copy of each log that is sent leaves out the connections whose source or
+    destination port is in the list (the same rule as --exclude-ports in the analyses): their new_conn
+    line and every pkt / ech line of the same id. The local log files are never changed.
+
+    Only new_conn lines carry the ports, and a connection goes on from one log file to the next, so the
+    files of a router are filtered in order, carrying the ids of the excluded connections that are still
+    open. A new_conn that reuses an id ends the previous connection with that id. pkt / ech lines whose
+    new_conn is in no local file are kept (as the extractors, which then count them as orphans). Dropping
+    whole connections does not move the other packets: a pkt time is relative to the previous packet of
+    the SAME connection.
+
+    Per router (state_dir/push_filter/<router>.json) it keeps:
+      base, base_web   the excluded ids open at the start of a recent file, so the next push starts there
+                       instead of re-reading the router's older logs;
+      sent             name -> [local size, digest] of the filtered copies sent: when a file grows, the
+                       later files are filtered again and the ones whose copy changed are sent again.
+    Without a usable checkpoint (first push with the filter, --force, an old file that changed) the state
+    is rebuilt from the logs of the LOOKBACK_S before the first file to send; ids with no activity for
+    LOOKBACK_S are forgotten (a later packet of such an id is kept)."""
+    LOOKBACK_S = 2 * 86400
+    KEEP_FILES = 3                     # the checkpoint stays at least this many files before the newest
+
+    def __init__(self, cfg):
+        self.ports = sorted({int(p) for p in cfg["push"]["exclude_ports"]})
+        self.pset = set(self.ports)
+        self.dir = os.path.join(cfg["paths"]["state_dir"], "push_filter")
+        self.logs_dir = cfg["paths"]["logs_dir"]
+        self.open_s = max(6.0, 3 * float(cfg["server"].get("assume_complete_hours", 2))) * 3600
+        self.cache, self.pending = {}, {}
+        self.n_raw = self.n_out = 0
+
+    def _path(self, r):
+        return os.path.join(self.dir, r + ".json")
+
+    def _load(self, r):
+        if r not in self.cache:
+            c = load_json(self._path(r), {})
+            if c.get("ports") != self.ports:                  # first time, or other ports: start again
+                c = {"ports": self.ports, "base": None, "base_web": {}, "sent": {}}
+            self.cache[r] = c
+        return self.cache[r]
+
+    def _port(self, x):
+        try:
+            return int(x)
+        except ValueError:
+            return -1
+
+    def filter_bytes(self, raw, web, t):
+        """raw log bytes -> the bytes to send. web = {id: last activity (file time)} of the excluded
+        connections still open; updated in place."""
+        pset, keep = self.pset, []
+        for line in raw.splitlines(keepends=True):
+            if line.startswith(b"pkt,") or line.startswith(b"ech,"):
+                j = line.find(b",", 4)
+                lid = (line[4:j] if j >= 0 else line[4:]).rstrip(b"\r\n")
+                if lid in web:
+                    web[lid] = t
+                    continue
+            elif line.startswith(b"new_conn,"):
+                p = line.rstrip(b"\r\n").split(b",")
+                if len(p) >= 9:                               # a damaged line is kept (the extractors skip it)
+                    if self._port(p[7]) in pset or self._port(p[8]) in pset:
+                        web[p[1]] = t
+                        continue
+                    web.pop(p[1], None)                       # id reused by a connection that is kept
+            keep.append(line)
+        return b"".join(keep)
+
+    def _prune(self, web, t):
+        old = t - self.LOOKBACK_S
+        for k in [k for k, v in web.items() if v < old]:
+            del web[k]
+
+    def stream(self, todo, have_all):
+        """Yield (router, file, local size, filtered bytes) for every file to send: the files in todo
+        ({router: [(file, size)]}) plus the later files whose filtered copy changed since it was sent."""
+        for r, need_l in todo.items():
+            need = {f for f, _ in need_l}
+            names = sorted(have_all[r], key=file_order)
+            c = self._load(r)
+            first = min(names.index(f) for f in need)
+            if c.get("base") in names and names.index(c["base"]) <= first:
+                start = names.index(c["base"])
+                web = {k.encode("latin-1"): v for k, v in c.get("base_web", {}).items()}
+            else:                                             # rebuild the state from the recent logs
+                t_first = file_time_s(names[first]) or 0
+                start = next(i for i, f in enumerate(names) if (file_time_s(f) or 0) >= t_first - self.LOOKBACK_S
+                             or i == first)
+                web = {}
+            now_s = time.time()
+            recent = next((i for i, f in enumerate(names) if (file_time_s(f) or 0) >= now_s - self.open_s),
+                          len(names))
+            new_base = max(start, min(len(names) - self.KEEP_FILES, recent))
+            next_prune = None
+            for i in range(start, len(names)):
+                f = names[i]
+                t = file_time_s(f) or 0
+                if next_prune is None or t >= next_prune:
+                    self._prune(web, t); next_prune = t + 3600
+                if i == new_base:
+                    self._prune(web, t)
+                    c["base"] = f
+                    c["base_web"] = {k.decode("latin-1"): v for k, v in web.items()}
+                try:
+                    with open(os.path.join(self.logs_dir, r, f), "rb") as fh:
+                        raw = fh.read()
+                except OSError as e:
+                    log(f"push: cannot read {r}/{f}: {e}")
+                    continue
+                out = self.filter_bytes(raw, web, t)
+                if f not in need:
+                    rec = c["sent"].get(f)
+                    # before the first file to send: only read for the state; a file sent before the
+                    # filter existed (or marked as sent) has no digest and is left as it is
+                    if i < first or rec is None or rec[1] == hashlib.sha1(out).hexdigest()[:16]:
+                        continue
+                self.pending[f"{r}/{f}"] = (r, f, len(raw), hashlib.sha1(out).hexdigest()[:16])
+                self.n_raw += len(raw); self.n_out += len(out)
+                yield r, f, len(raw), out
+            self._save(r)
+
+    def confirm(self, name):
+        """The remote side unpacked this file: remember the digest of the copy it got."""
+        it = self.pending.pop(name, None)
+        if it is not None:
+            r, f, size, dig = it
+            self._load(r)["sent"][f] = [size, dig]
+
+    def _save(self, r):
+        c = self.cache.get(r)
+        if c is None:
+            return
+        t_base = file_time_s(c["base"] or "") or time.time()
+        c["sent"] = {f: v for f, v in c["sent"].items() if (file_time_s(f) or 0) >= t_base - self.LOOKBACK_S}
+        os.makedirs(self.dir, exist_ok=True)
+        atomic_json(self._path(r), c)
+
+    def save(self):
+        for r in self.cache:
+            self._save(r)
+
+
 def do_push(cfg, a, state):
     """Send the local logs to the analysis machine over ssh (a gzip-compressed tar stream; scp is
     blocked on some Windows laptops). The laptop remembers what it sent (name +
@@ -536,7 +685,7 @@ def do_push(cfg, a, state):
     rdir = rdir.rstrip("/") or "/"
     fpat = re.compile(cfg["server"]["file_pattern"])
     sent = {} if a.force else load_json(sent_path(cfg), {})
-    todo = {}
+    todo, have_all = {}, {}
     for rd in router_dirs(cfg):
         r = os.path.basename(rd)
         with os.scandir(rd) as it:
@@ -545,6 +694,7 @@ def do_push(cfg, a, state):
         fs = sorted((f for f, n in have.items() if got.get(f) != n), key=file_order)
         if fs:
             todo[r] = [(f, have[f]) for f in fs]
+            have_all[r] = have
     n = sum(len(v) for v in todo.values())
     if a.mark_sent:
         for r, fs in todo.items():
@@ -554,7 +704,9 @@ def do_push(cfg, a, state):
         return True
     if not n:
         log("push: nothing new to send"); return True
-    log(f"push: {n} files of {len(todo)} routers -> {u['target']}")
+    filt = PortFilter(cfg) if u["exclude_ports"] else None
+    log(f"push: {n} files of {len(todo)} routers -> {u['target']}" +
+        (f"  (without the connections on port {', '.join(map(str, filt.ports))})" if filt else ""))
     if a.dry_run:
         return True
     opts = (["-o", "BatchMode=yes"] if u["batch_mode"] else []) + [str(o) for o in u["ssh_options"]]
@@ -581,7 +733,18 @@ def do_push(cfg, a, state):
             if name in by_name:
                 router, f, size = by_name[name]
                 sent.setdefault(router, {})[f] = size
+                if filt is not None:
+                    filt.confirm(name)
         n_sent[0] = max(n_sent[0], len(names))
+
+    if filt is None:
+        stream = ((router, f, size, None) for router, f, size in items)
+    else:
+        def stream_filtered():
+            for router, f, size, data in filt.stream(todo, have_all):
+                by_name[f"{router}/{f}"] = (router, f, size)    # the size of the local file that was read
+                yield router, f, size, data
+        stream = stream_filtered()
 
     def progress(n_written):
         record(done[:-1])                      # the last name may still be unpacking
@@ -591,11 +754,16 @@ def do_push(cfg, a, state):
 
     err = "interrupted"
     try:
-        err = _send_tar(untar, logs_dir, items, done, progress)
+        err = _send_tar(untar, logs_dir, stream, done, progress)
     finally:
         record(done if err is None else done[:-1])
         atomic_json(sent_path(cfg), sent)                  # what was sent stays recorded, even on Ctrl+C
+        if filt is not None:
+            filt.save()
     ok = err is None
+    if filt is not None and filt.n_raw:
+        log(f"push: port {', '.join(map(str, filt.ports))} left out: sent {human(filt.n_out)} of "
+            f"{human(filt.n_raw)} ({100 * (1 - filt.n_out / filt.n_raw):.0f}% less)")
     if ok:
         state["last_push"] = now_iso()
     else:
@@ -607,6 +775,7 @@ def do_push(cfg, a, state):
 
 def _send_tar(untar, logs_dir, items, done, progress, every=2000):
     """Stream router/<file> for all items as one .tar.gz into 'ssh host tar -xzv' (file dates kept).
+    items: (router, file, size, data); data = the bytes to send in place of the file (None = the file).
     The names the remote tar prints are appended to done; progress(n) is called every 'every' files.
     Returns None when the remote side unpacked everything, otherwise the error text."""
     with tempfile.TemporaryFile() as errf:        # a file, not a pipe: ssh can never block on it
@@ -620,12 +789,16 @@ def _send_tar(untar, logs_dir, items, done, progress, every=2000):
         try:
             with gzip.GzipFile(fileobj=proc.stdin, mode="wb", compresslevel=6, mtime=0) as gz, \
                     tarfile.open(fileobj=gz, mode="w|", format=tarfile.PAX_FORMAT) as tf:
-                for i, (router, f, _n) in enumerate(items, 1):
+                for i, (router, f, _n, data) in enumerate(items, 1):
                     path = os.path.join(logs_dir, router, f)
                     ti = tf.gettarinfo(path, arcname=f"{router}/{f}")
                     ti.uid = ti.gid = 0; ti.uname = ti.gname = ""; ti.mode = 0o644
-                    with open(path, "rb") as fh:
-                        tf.addfile(ti, fh)
+                    if data is not None:
+                        ti.size = len(data)
+                        tf.addfile(ti, io.BytesIO(data))
+                    else:
+                        with open(path, "rb") as fh:
+                            tf.addfile(ti, fh)
                     if i % every == 0:
                         progress(i)
         except OSError as e:                      # ssh ended early (it says why on stderr) or a local error
@@ -669,9 +842,10 @@ def _load_module(path, name):
     return mod
 
 
-def _extract_router(kind, script, rdir, out_path, bin_s, store_router=""):
+def _extract_router(kind, script, rdir, out_path, bin_s, store_router="", exclude_ports=()):
     """Worker: one router -> one parquet part with the project's own extractor code (from the router's
-    logs, or from its packet store when store_router is given)."""
+    logs, or from its packet store when store_router is given), without the connections on exclude_ports."""
+    kw = {"exclude_ports": list(exclude_ports)} if exclude_ports else {}
     import sys
     if os.path.dirname(script) not in sys.path:        # process_store imports packet_store next to it
         sys.path.insert(0, os.path.dirname(script))
@@ -681,13 +855,13 @@ def _extract_router(kind, script, rdir, out_path, bin_s, store_router=""):
     if os.path.exists(tmp):
         os.remove(tmp)
     if kind == "flows" and store_router:
-        res = mod.process_store(store_router, name[:12], tmp, router_name=name, bin_s=bin_s)
+        res = mod.process_store(store_router, name[:12], tmp, router_name=name, bin_s=bin_s, **kw)
     elif kind == "oui_series" and store_router:
-        res = mod.process_store(store_router, name[:12], tmp, bin_s)
+        res = mod.process_store(store_router, name[:12], tmp, bin_s, **kw)
     elif kind == "flows":        # new_data_feature_extractor.process_router(dir, id, out, router_name, bin_s)
-        res = mod.process_router(rdir, name[:12], tmp, router_name=name, bin_s=bin_s)
+        res = mod.process_router(rdir, name[:12], tmp, router_name=name, bin_s=bin_s, **kw)
     elif kind == "oui_series":  # oui_series_extractor.process_router(dir, name, out, bin_s)
-        res = mod.process_router(rdir, name[:12], tmp, bin_s)
+        res = mod.process_router(rdir, name[:12], tmp, bin_s, **kw)
     else:
         raise ValueError(f"unknown extract kind {kind}")
     if os.path.exists(tmp):
@@ -696,6 +870,11 @@ def _extract_router(kind, script, rdir, out_path, bin_s, store_router=""):
     if os.path.exists(out_path):
         os.remove(out_path)                  # this router has no rows now
     return False, res
+
+
+def data_ports(cfg):
+    """[data] exclude_ports: the ports whose connections are left out of the data files (sorted)."""
+    return sorted({int(p) for p in cfg["data"]["exclude_ports"]})
 
 
 def extract(cfg, product, force=False):
@@ -713,7 +892,10 @@ def extract(cfg, product, force=False):
     man = load_json(man_path, {})
     fpat = re.compile(cfg["server"]["file_pattern"])
     sdir = store_dir(cfg)
+    excl = data_ports(cfg)
     code_sig = f"{os.path.getmtime(script)}:{bin_s}" + (":store" if sdir else "")   # re-extract all if the extractor changed
+    if excl:                                          # ... or the ports left out
+        code_sig += ":no" + "-".join(map(str, excl))
     if man.get("_code") != code_sig:
         man = {"_code": code_sig}
 
@@ -744,7 +926,7 @@ def extract(cfg, product, force=False):
     t0 = time.time()
     with ProcessPoolExecutor(max_workers=workers) as ex:
         futs = {ex.submit(_extract_router, kind, script, rd, os.path.join(cache, r + ".parquet"), bin_s,
-                          os.path.join(sdir, r) if sdir else ""):
+                          os.path.join(sdir, r) if sdir else "", excl):
                 (r, fp) for rd, r, fp in jobs}
         for i, fu in enumerate(as_completed(futs), 1):
             r, fp = futs[fu]
@@ -933,6 +1115,8 @@ def do_prepare(cfg, a, state, run_dir, only):
         # what the analyses see: with the packet store, the store (unchanged while only the newest,
         # still open log file of a router grows, or when converted logs are deleted)
         state["prepared_fp"] = store_fingerprint(cfg) if sdir else data_fp
+        if data_ports(cfg):                  # other ports left out = other data for the analyses
+            state["prepared_fp"] += ":no" + "-".join(map(str, data_ports(cfg)))
         state["prepared_at"] = now_iso()
         state["prepared_info"] = {"n_log_files": n_files, "n_routers": len(router_dirs(cfg)),
                                   "data_until": state.get("last_download")}

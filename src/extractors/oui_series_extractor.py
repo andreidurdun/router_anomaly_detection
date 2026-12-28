@@ -187,8 +187,11 @@ def process_store(store_router, router_name, out_path, bin_s):
     instead of its logs, batch by batch. Returns (n_series, n_pkts, 0, 0)."""
     import packet_store as PS                   # next to this file
     binms = int(bin_s) * 1000
-    conns = PS.read_conns(store_router)
-    real = conns[conns["oui"].map(is_real_oui)]
+    cp = PS._parts(store_router, "conns")             # only the two columns needed (a router can have ~20M)
+    conns = (pd.concat([pd.read_parquet(p, columns=["uid", "oui"]) for p in cp], ignore_index=True)
+             if cp else pd.DataFrame(columns=["uid", "oui"]))
+    ok = {o: is_real_oui(o) for o in conns["oui"].unique()}
+    real = conns[conns["oui"].map(ok).astype(bool)]
     oui_of = pd.Series(real["oui"].to_numpy(), index=real["uid"].to_numpy())
     accs, spans, n_pkts = [], [], 0
     for b in PS.iter_packets(store_router):

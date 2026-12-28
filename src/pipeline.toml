@@ -91,7 +91,7 @@ needs = ["{data}/new_data_aggregated_5min.parquet"]
 enabled = true
 every_hours = 24
 keep = 3
-timeout_hours = 12
+timeout_hours = 24
 
 [[jobs]]
 name = "kl_5min_1h"                # KL · 5-minute data · flows ≥ 1 h
@@ -105,7 +105,7 @@ needs = ["{data}/new_data_aggregated_5min.parquet"]
 enabled = true
 every_hours = 24
 keep = 3
-timeout_hours = 12
+timeout_hours = 24
 
 [[jobs]]
 name = "kl_1min_1h"                # KL · 1-minute data · flows ≥ 1 h
@@ -119,12 +119,13 @@ needs = ["{data}/new_data_aggregated_60s.parquet"]
 enabled = true
 every_hours = 24
 keep = 3
-timeout_hours = 12
+timeout_hours = 24
 
 [[jobs]]
 name = "kde_5min"                  # KDE · 5-minute data
 script = "methods/kde_anomaly.py"
-args = ["--csv", "{data}/new_data_aggregated_5min.parquet", "--bin", "5min", "--reg", "concat",
+args = ["--csv", "{data}/new_data_aggregated_5min.parquet", "--bin", "5min", "--min-bins", "2", "--min-packets", "10",
+        "--reg", "concat",
         "--channels", "fwd_packet_count,bwd_packet_count,fwd_mean_packet_size,bwd_mean_packet_size,fwd_std_packet_size,bwd_std_packet_size,fwd_mean_iat,bwd_mean_iat",
         "--pca-dim", "16", "--anomaly-frac", "0.05", "--threshold", "gpd",
         "--length-groups", "30,120,480,1440", "--exclude-ports", "443", "--device", "auto", "--root", "{root}"]
@@ -133,12 +134,13 @@ needs = ["{data}/new_data_aggregated_5min.parquet"]
 enabled = true
 every_hours = 24
 keep = 3
-timeout_hours = 8
+timeout_hours = 12
 
 [[jobs]]
 name = "kde_1min"                  # KDE · 1-minute data
 script = "methods/kde_anomaly.py"
-args = ["--csv", "{data}/new_data_aggregated_60s.parquet", "--bin", "1min", "--reg", "concat",
+args = ["--csv", "{data}/new_data_aggregated_60s.parquet", "--bin", "1min", "--min-bins", "60", "--min-packets", "10",
+        "--reg", "concat",
         "--channels", "fwd_packet_count,bwd_packet_count,fwd_mean_packet_size,bwd_mean_packet_size,fwd_std_packet_size,bwd_std_packet_size,fwd_mean_iat,bwd_mean_iat",
         "--pca-dim", "16", "--anomaly-frac", "0.05", "--threshold", "gpd",
         "--length-groups", "30,120,480,1440", "--exclude-ports", "443", "--device", "auto", "--root", "{root}"]
@@ -147,7 +149,7 @@ needs = ["{data}/new_data_aggregated_60s.parquet"]
 enabled = true
 every_hours = 24
 keep = 3
-timeout_hours = 8
+timeout_hours = 12
 
 [[jobs]]
 name = "kl_oui_5min_10min"         # KL per device maker (OUI) · 5-minute data · flows ≥ 10 min
@@ -167,7 +169,8 @@ timeout_hours = 24
 [[jobs]]
 name = "kde_oui_5min"              # KDE per device maker (OUI) · 5-minute data
 script = "methods/kde_anomaly.py"
-args = ["--csv", "{data}/new_data_aggregated_5min.parquet", "--bin", "5min", "--reg", "concat",
+args = ["--csv", "{data}/new_data_aggregated_5min.parquet", "--bin", "5min", "--min-bins", "2", "--min-packets", "10",
+        "--reg", "concat",
         "--channels", "fwd_packet_count,bwd_packet_count,fwd_mean_packet_size,bwd_mean_packet_size,fwd_std_packet_size,bwd_std_packet_size,fwd_mean_iat,bwd_mean_iat",
         "--pca-dim", "16", "--anomaly-frac", "0.05", "--threshold", "gpd", "--per-oui", "--min-oui-flows", "50",
         "--length-groups", "30,120,480,1440", "--exclude-ports", "443", "--device", "auto", "--root", "{root}"]
@@ -176,7 +179,7 @@ needs = ["{data}/new_data_aggregated_5min.parquet"]
 enabled = true
 every_hours = 24
 keep = 3
-timeout_hours = 8
+timeout_hours = 12
 
 [[jobs]]
 name = "device_maker_windows"      # Device-maker traffic (windows) · KDE / KL
@@ -189,7 +192,7 @@ needs = ["{data}/oui_windows.parquet"]
 enabled = true
 every_hours = 24
 keep = 3
-timeout_hours = 8
+timeout_hours = 12
 
 # Forecasting is the slowest (one Chronos forecast per window of every long series): off by
 # default. Turn on the ones you want; each one REPLACES its previous results (same folder).

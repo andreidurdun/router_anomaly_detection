@@ -42,7 +42,7 @@ import numpy as np
 import pandas as pd
 
 import anomaly_kl as AK             # next to this file (src/methods/)
-import kde_density as KDE
+import kde_anomaly as KDE              # KDE density functions (next to this file)
 
 CHANNELS = ["packet_count", "bytes", "n_conns"]
 

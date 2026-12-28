@@ -195,27 +195,59 @@ def process_router(router_dir, router_id, out_path, router_name=None, bin_s=DEFA
     return len(meta), n_pkts, len(df), orphan, bad
 
 
-def process_store(store_router, router_id, out_path, router_name=None, bin_s=DEFAULT_BIN_S):
-    """The same per-(connection, bin) features as process_router(), computed from the router's PACKET
-    STORE (packet_store.py) instead of its logs. Streams the packets batch by batch (the gap to the
-    previous packet of a connection+direction is carried across batches), so memory is
-    O(connections x bins), not O(packets). Returns (n_conns, n_pkts, n_rows, 0, 0)."""
-    import packet_store as PS                   # next to this file
-    binms = int(bin_s) * 1000
+# process_store() splits a big router into chunks of connections (uid % n_chunks == k), each one read
+# and aggregated on its own, so the memory per worker stays bounded (the rows of a connection never span chunks)
+CHUNK_PACKETS = 8_000_000          # about 2-3 GB of memory per chunk in the worst case (one row per packet)
+CHUNK_CONNS = 1_000_000
+
+
+def _store_chunks(store_router, bin_s):
+    import packet_store as PS
+    st = PS.load_state(store_router)
+    n = max(int(st.get("n_packets", 0)) / CHUNK_PACKETS, int(st.get("n_conns", 0)) / CHUNK_CONNS)
+    n *= max(1.0, 300.0 / float(bin_s)) ** 0.5           # smaller bins -> more rows per connection
+    return max(1, int(np.ceil(n)))
+
+
+def _iter_file(path, batch_rows=4_000_000):
+    for b in pq.ParquetFile(path).iter_batches(batch_size=batch_rows):
+        yield b.to_pandas()
+
+
+def _split_packets(store_router, n_chunks, tmp_dir):
+    """One pass over the router's packets, written to n_chunks files by uid % n_chunks (log order kept)."""
+    import packet_store as PS
+    paths = [os.path.join(tmp_dir, f"chunk{k}.parquet") for k in range(n_chunks)]
+    writers = [pq.ParquetWriter(p, PS.PKT_SCHEMA) for p in paths]
+    try:
+        for b in PS.iter_packets(store_router):
+            key = b["uid"].to_numpy() % n_chunks
+            for k in range(n_chunks):
+                part = b[key == k]
+                if len(part):
+                    writers[k].write_table(pa.Table.from_pandas(part, schema=PS.PKT_SCHEMA, preserve_index=False))
+    finally:
+        for w in writers:
+            w.close()
+    return paths
+
+
+def _store_aggregate(batches, binms):
+    """(uid, bin, dir) aggregates of the packets of these batches. Returns (DataFrame or None, n_pkts)."""
     parts, carry, n_pkts = [], None, 0          # carry: last ts_ms per (uid, dir), key = uid*2 + dir
-    for b in PS.iter_packets(store_router):
+    for b in batches:
         if b.empty:
             continue
         n_pkts += len(b)
         b = b.reset_index(drop=True)
         b["k"] = b["uid"].to_numpy(np.int64) * 2 + b["dir"].to_numpy(np.int64)
         b = b.sort_values("k", kind="stable")           # stable: keeps the log (time) order per key
-        k = b["k"].to_numpy(); ts = b["ts_ms"].to_numpy(np.int64)
+        kk = b["k"].to_numpy(); ts = b["ts_ms"].to_numpy(np.int64)
         prev = np.empty(len(b), np.int64); prev[1:] = ts[:-1]
-        first = np.ones(len(b), bool); first[1:] = k[1:] != k[:-1]
+        first = np.ones(len(b), bool); first[1:] = kk[1:] != kk[:-1]
         prev_ok = ~first
         if carry is not None and first.any():
-            cp = carry.reindex(k[first])
+            cp = carry.reindex(kk[first])
             prev[first] = cp.fillna(-1).to_numpy(np.int64)
             prev_ok[first] = cp.notna().to_numpy()
         bins = ts // binms
@@ -224,42 +256,92 @@ def process_store(store_router, router_id, out_path, router_name=None, bin_s=DEF
         size = b["size"].to_numpy(np.float64)
         g = pd.DataFrame({"uid": b["uid"].to_numpy(), "bin": bins, "dir": b["dir"].to_numpy(),
                           "n": 1, "sb": size, "sq": size * size, "gap": gap})
+        del b, size, gap, prev, first, prev_ok
         a = g.groupby(["uid", "bin", "dir"], sort=False).agg(
             n=("n", "sum"), sb=("sb", "sum"), sq=("sq", "sum"),
             siat=("gap", "sum"), niat=("gap", "count"), mx=("gap", "max"))
+        del g
         parts.append(a)
-        last = pd.Series(ts, index=k).groupby(level=0).last()
+        last = pd.Series(ts, index=kk).groupby(level=0).last()
         carry = last if carry is None else pd.concat([carry, last]).groupby(level=0).last()
     if not parts:
-        return 0, 0, 0, 0, 0
+        return None, n_pkts
     a = pd.concat(parts)
-    if len(parts) > 1:                                  # a (uid, bin, dir) can span two batches
+    del parts
+    if a.index.has_duplicates:                         # a (uid, bin, dir) can span two batches
         a = a.groupby(level=[0, 1, 2]).agg(n=("n", "sum"), sb=("sb", "sum"), sq=("sq", "sum"),
                                            siat=("siat", "sum"), niat=("niat", "sum"), mx=("mx", "max"))
-    a = a.reset_index()
-    a["mean_size"] = a["sb"] / a["n"]
-    a["std_size"] = np.sqrt(np.maximum(a["sq"] / a["n"] - a["mean_size"] ** 2, 0.0))
-    a["mean_iat"] = np.where(a["niat"] > 0, a["siat"] / a["niat"].where(a["niat"] > 0, 1), 0.0)
-    a["max_iat"] = a["mx"].fillna(0.0)
-    wide = None
-    for dv, d in ((1, "fwd"), (0, "bwd")):
-        x = a[a["dir"] == dv].set_index(["uid", "bin"])[["n", "sb", "mean_size", "mean_iat", "std_size", "max_iat"]]
-        x.columns = [f"{d}_packet_count", f"{d}_bytes", f"{d}_mean_packet_size", f"{d}_mean_iat",
-                     f"{d}_std_packet_size", f"{d}_max_iat"]
-        wide = x if wide is None else wide.join(x, how="outer")
-    df = wide.fillna(0.0).astype("float64").reset_index()
-    df["packet_count"] = df["fwd_packet_count"] + df["bwd_packet_count"]
-    c = PS.read_conns(store_router).rename(columns={"start_ms": "start"})
-    df = df.merge(c, on="uid", how="left")
-    df["datetime"] = pd.to_datetime(df["bin"] * int(bin_s), unit="s")
-    df["router"] = router_name or router_id
-    df["is_iot"] = pd.to_numeric(df["is_iot"], errors="coerce").fillna(0).astype("int8")
-    for col in OUT_COLS:
-        if col not in df.columns:
-            df[col] = 0
-    df = df[OUT_COLS]
-    pq.write_table(pa.Table.from_pandas(df, preserve_index=False), out_path)
-    return len(c), n_pkts, len(df), 0, 0
+    return a.reset_index(), n_pkts
+
+
+def process_store(store_router, router_id, out_path, router_name=None, bin_s=DEFAULT_BIN_S):
+    """The same per-(connection, bin) features as process_router(), computed from the router's PACKET
+    STORE (packet_store.py) instead of its logs. Streams the packets batch by batch (the gap to the
+    previous packet of a connection+direction is carried across batches). A big router is first split
+    on disk into chunks of connections (uid % n_chunks), done one at a time, so memory stays bounded.
+    Returns (n_conns, n_pkts, n_rows, 0, 0)."""
+    import shutil
+    import tempfile
+    import packet_store as PS                   # next to this file
+    binms = int(bin_s) * 1000
+    n_chunks = _store_chunks(store_router, bin_s)
+    conn_parts = PS._parts(store_router, "conns")
+    conns = pa.concat_tables([pq.read_table(p) for p in conn_parts]) if conn_parts else None
+    ech = [pq.read_table(p).column("uid").to_numpy() for p in PS._parts(store_router, "ech")]
+    ech_u = np.unique(np.concatenate(ech)) if ech else np.array([], np.int64)
+    tmp_dir = tempfile.mkdtemp(prefix=".chunks_", dir=os.path.dirname(os.path.abspath(out_path))) if n_chunks > 1 else None
+    writer, n_pkts, n_rows = None, 0, 0
+    try:
+        sources = (_split_packets(store_router, n_chunks, tmp_dir) if n_chunks > 1 else [None])
+        for k, src in enumerate(sources):
+            a, n = _store_aggregate(PS.iter_packets(store_router) if src is None else _iter_file(src), binms)
+            if src is not None:
+                os.remove(src)
+            n_pkts += n
+            if a is None:
+                continue
+            a["mean_size"] = a["sb"] / a["n"]
+            a["std_size"] = np.sqrt(np.maximum(a["sq"] / a["n"] - a["mean_size"] ** 2, 0.0))
+            a["mean_iat"] = np.where(a["niat"] > 0, a["siat"] / a["niat"].where(a["niat"] > 0, 1), 0.0)
+            a["max_iat"] = a["mx"].fillna(0.0)
+            wide = None
+            for dv, d in ((1, "fwd"), (0, "bwd")):
+                x = a[a["dir"] == dv].set_index(["uid", "bin"])[["n", "sb", "mean_size", "mean_iat", "std_size", "max_iat"]]
+                x.columns = [f"{d}_packet_count", f"{d}_bytes", f"{d}_mean_packet_size", f"{d}_mean_iat",
+                             f"{d}_std_packet_size", f"{d}_max_iat"]
+                wide = x if wide is None else wide.join(x, how="outer")
+            del a, x
+            df = wide.fillna(0.0).astype("float64").reset_index()
+            del wide
+            df["packet_count"] = df["fwd_packet_count"] + df["bwd_packet_count"]
+            if conns is not None:
+                ct = conns if n_chunks == 1 else conns.filter(pa.array(conns.column("uid").to_numpy() % n_chunks == k))
+                c = ct.to_pandas().rename(columns={"start_ms": "start"})
+                c["has_ech"] = np.isin(c["uid"].to_numpy(), ech_u).astype("int64")
+                df = df.merge(c, on="uid", how="left")
+                del c, ct
+            df["datetime"] = pd.to_datetime(df["bin"] * int(bin_s), unit="s")
+            df["router"] = router_name or router_id
+            df["is_iot"] = pd.to_numeric(df["is_iot"], errors="coerce").fillna(0).astype("int8") \
+                if "is_iot" in df.columns else 0
+            for col in OUT_COLS:
+                if col not in df.columns:
+                    df[col] = 0
+            t = pa.Table.from_pandas(df[OUT_COLS], preserve_index=False)
+            del df
+            if writer is None:
+                writer = pq.ParquetWriter(out_path, t.schema)
+            elif t.schema != writer.schema:
+                t = t.cast(writer.schema)
+            writer.write_table(t)
+            n_rows += len(t)
+            del t
+    finally:
+        if writer is not None:
+            writer.close()
+        if tmp_dir:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+    return (len(conns) if conns is not None else 0), n_pkts, n_rows, 0, 0
 
 
 def _toint(x):

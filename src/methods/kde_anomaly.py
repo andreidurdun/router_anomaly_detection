@@ -39,12 +39,12 @@ USAGE
 import argparse
 import json
 import os
+import time
 
+import anomaly_kl as AK
 import numpy as np
 import pandas as pd
 
-import anomaly_kl as AK             # next to this file (src/methods/)
-import kde_density as KDE
 
 CHANNELS = "packet_count,fwd_mean_iat,fwd_mean_packet_size,bwd_mean_iat,bwd_mean_packet_size"
 
@@ -118,6 +118,8 @@ def main():
     ap.add_argument("--min-oui-flows", type=int, default=50,
                     help="--per-oui: minimum flows of an OUI (in a length group) to analyse it (default 50)")
     args = ap.parse_args()
+    global KDE_DEVICE
+    KDE_DEVICE = args.device                  # KDE scoring on the GPU when --device allows it
     channels = [c.strip() for c in args.channels.split(",") if c.strip()]
     try:
         args.exclude_ports = AK.parse_ports(args.exclude_ports)
@@ -138,7 +140,7 @@ def main():
         z = np.load(args.emb, allow_pickle=True)
         cids = np.array([str(c) for c in z["cid"]]) if "cid" in z else None
         if "emb_raw" in z:                      # new cache: raw embeddings -> project fresh
-            P = KDE._project(z["emb_raw"], args.pca_dim, robust=args.robust_scale)
+            P = _project(z["emb_raw"], args.pca_dim, robust=args.robust_scale)
             _log(f"loaded {len(P):,} raw embeddings from {args.emb}; re-projected (pca={args.pca_dim}, "
                  f"whitened)")
         else:                                   # old cache: only projected P -> whiten it now
@@ -180,7 +182,7 @@ def main():
         if groups is not None:
             _run_length_groups(flows, groups, cids, emb_raw, meta_df, path, args, channels)
             return
-        P = KDE._project(emb_raw, args.pca_dim, robust=args.robust_scale)
+        P = _project(emb_raw, args.pca_dim, robust=args.robust_scale)
         _log(f"projected to {P.shape[1]}-D")
 
     out_dir = args.out_dir or _out_dir(args, path)
@@ -206,10 +208,10 @@ def _run_length_groups(flows, groups, cids, emb_raw, meta_df, path, args, channe
             continue
         gcids = cids[idx]
         gmeta = meta_df[meta_df["cid"].isin(set(gcids))] if meta_df is not None else None
-        P = KDE._project(emb_raw[idx], args.pca_dim, robust=args.robust_scale)
+        P = _project(emb_raw, args.pca_dim, robust=args.robust_scale, rows=idx)
         gdir = os.path.join(out_dir, sub)
         os.makedirs(gdir, exist_ok=True)
-        n_anom = _analyse(P, gcids, [flows[i] for i in idx], gmeta, emb_raw[idx], gdir, args, channels)
+        n_anom = _analyse(P, gcids, [flows[i] for i in idx], gmeta, None, gdir, args, channels)   # no raw cache per group (--emb cannot be combined with groups)
         done.append((sub, g["label"]))
         info.append({"group": sub, "label": g["label"], "min_minutes": g["lo"],
                      "max_minutes": None if np.isinf(g["hi"]) else g["hi"], "n_flows": int(len(idx)),
@@ -234,7 +236,7 @@ def _oui_pools(idx, cids, meta_df, min_n):
     """--per-oui: [(OUI, flow indices)] of the device makers with >= min_n flows among `idx`, largest
     first. The OUI is normalised as in anomaly_kl_oui.py (first 3 bytes, e.g. '087C39'); a randomised
     MAC keeps its own (random) OUI, as there."""
-    import anomaly_kl_mac as K
+    import anomaly_kl_oui as K                # normalize_oui (next to this file)
     if meta_df is None or "oui" not in meta_df.columns:
         return []
     o = (meta_df.drop_duplicates("cid").set_index("cid")["oui"]
@@ -270,10 +272,10 @@ def _run_per_oui(flows, groups, cids, emb_raw, meta_df, path, args, channels):
             _log(f"--- [{g['label']}] OUI {o} ({j + 1}/{len(pools)}): {len(idx):,} flows ---")
             gcids = cids[idx]
             gmeta = meta_df[meta_df["cid"].isin(set(gcids))] if meta_df is not None else None
-            P = KDE._project(emb_raw[idx], args.pca_dim, robust=args.robust_scale)
+            P = _project(emb_raw, args.pca_dim, robust=args.robust_scale, rows=idx)
             odir = os.path.join(gdir, f"oui_{o}")
             os.makedirs(odir, exist_ok=True)
-            n_anom = _analyse(P, gcids, [flows[i] for i in idx], gmeta, emb_raw[idx], odir, args, channels,
+            n_anom = _analyse(P, gcids, [flows[i] for i in idx], gmeta, None, odir, args, channels,
                               plots=False)
             done_o.append((f"oui_{o}", o))
             info_o.append({"oui": o, "n_flows": int(len(idx)), "n_flagged": int(n_anom)})
@@ -317,13 +319,13 @@ def _analyse(P, cids, flows, meta_df, emb_raw, out_dir, args, channels, plots=Tr
     # ---- KDE scoring ----
     _log(f"KDE scoring (bandwidth={args.bandwidth}"
          + (", leave-one-out" if args.leave_one_out else "") + ") ...")
-    scores, bw = KDE.kde_scores(P, args.bandwidth, leave_one_out=args.leave_one_out,
+    scores, bw = kde_scores(P, args.bandwidth, leave_one_out=args.leave_one_out,
                                 rips_gamma=args.rips_gamma)
     _log(f"bandwidth={bw:.4g}; neg-log-density median {np.median(scores):.3f}, max {scores.max():.3f}")
 
     # threshold: fixed fraction, or lookout GPD on the surprisal tail
     if args.threshold == "gpd":
-        pvals = KDE.gpd_anomaly_prob(scores, beta=args.beta)
+        pvals = gpd_anomaly_prob(scores, beta=args.beta)
         anomaly = pvals < args.alpha
         thr = float(scores[anomaly].min()) if anomaly.any() else float(scores.max())
         _log(f"flagged {int(anomaly.sum())} / {len(scores)} flows (GPD, p<{args.alpha}); "
@@ -518,7 +520,7 @@ def _plot_clustering(out_dir, P, anomaly, region, sig_ids):
 def _plot_score_dist(out_dir, scores, thr, frac):
     plt = _mpl()
     fig, ax = plt.subplots(figsize=(9, 4.5))
-    ax.hist(scores, bins=60, color="#888", alpha=0.8)
+    ax.hist(scores, bins=_safe_bins(scores, 60), color="#888", alpha=0.8)
     ax.axvline(thr, color="#d62728", ls="--", label="anomaly threshold")
     ax.set_xlabel("neg log-density (higher = rarer = more anomalous)"); ax.set_ylabel("flows")
     ax.set_title("KDE anomaly score distribution"); ax.legend(fontsize=8)
@@ -673,6 +675,287 @@ def _summary(out_dir, args, n, scores, anomaly, sig_ids, bw, sc, meta_df):
     with open(os.path.join(out_dir, "summary.txt"), "w") as fh:
         fh.write("\n".join(lines) + "\n")
     print("\n".join(lines))
+
+
+# ==================================================================================================
+# KDE DENSITY (formerly kde_density.py; also used by oui_router_anomaly.py)
+# kde_density.py  (src/methods/)
+#
+# Kernel Density Estimation (KDE) anomaly scoring in the embedding space. Two uses:
+#
+#   single-sample (default): fit a KDE on all points, score each point by its negative
+#     log-density -- points in low-density (rare) regions get high anomaly scores. This is
+#     an independent, A/B-agnostic detector, usable as a filter alongside LOF / Isolation
+#     Forest for non-circular validation.
+#
+#   two-sample (--reference B): fit one KDE on A and one on B and score each A-point by the
+#     log density-ratio log p_A(x) - log p_B(x). High = dense in A but rare in B -- the same
+#     question the KL method asks, via KDE instead of k-NN.
+#
+# IMPORTANT: KDE degrades badly in high dimensions (the embedding is ~768-D). Always run on
+# PCA-projected embeddings (e.g. --pca-dim 16..64), never on the raw 768-D vectors, or the
+# density becomes near-uniform and the scores are meaningless. The functions here take
+# already-projected X; the CLI projects for you.
+#
+# Bandwidth: the single most important parameter. Chosen by Scott's / Silverman's rule by
+# default (fast, reasonable), or by cross-validation with --bandwidth cv (slower, better).
+# ==================================================================================================
+# KDE on the GPU (exact, same results as sklearn up to float32 rounding) for large samples.
+# kde_anomaly sets KDE_DEVICE from --device; "cpu" keeps sklearn.
+KDE_DEVICE = "auto"
+KDE_GPU_MIN_N = 2000
+
+
+def _torch_device(n):
+    """torch device for an exact KDE of n points, or None for sklearn."""
+    if n < KDE_GPU_MIN_N or str(KDE_DEVICE) == "cpu":
+        return None
+    try:
+        import torch
+    except ImportError:
+        return None
+    forced = os.environ.get("KDE_TORCH_DEVICE")          # tests: run the torch path on the CPU
+    if forced:
+        return torch.device(forced)
+    if str(KDE_DEVICE).startswith("cuda") and torch.cuda.is_available():
+        return torch.device(KDE_DEVICE)
+    return torch.device("cuda") if torch.cuda.is_available() else None
+
+
+def _lse_sq_dist(Q, T, bws, dev, q_chunk=2048, t_chunk=16384):
+    """For every row q of Q and every bandwidth h: log sum_j exp(-|q - T_j|^2 / (2 h^2)),
+    exact (all pairs), in tiles on the device. Distances in float64, so the nearest point
+    (the point itself when Q is T) is exact; the kernel terms relative to it in float32.
+    Returns float64 (len(Q), len(bws))."""
+    import torch
+    mu = T.mean(axis=0)
+    Qt = torch.as_tensor(np.asarray(Q - mu, dtype=np.float64), device=dev)
+    Tt = torch.as_tensor(np.asarray(T - mu, dtype=np.float64), device=dev)
+    c64 = 1.0 / (2.0 * np.asarray(bws, dtype=np.float64) ** 2)
+    tn = (Tt * Tt).sum(1)
+    out = np.empty((len(Q), len(bws)))
+    for q0 in range(0, len(Qt), q_chunk):
+        q = Qt[q0:q0 + q_chunk]
+        qn = (q * q).sum(1)
+        dmin = torch.full((len(q),), float("inf"), dtype=torch.float64, device=dev)
+        acc = torch.zeros((len(q), len(bws)), dtype=torch.float64, device=dev)
+        for t0 in range(0, len(Tt), t_chunk):
+            d2 = (qn[:, None] + tn[None, t0:t0 + t_chunk]).addmm_(q, Tt[t0:t0 + t_chunk].T, alpha=-2.0)
+            d2.clamp_(min=0.0)
+            new_min = torch.minimum(dmin, d2.min(1).values)
+            rel = (d2 - new_min[:, None]).float()               # >= 0, 0 at the nearest point
+            for b in range(len(bws)):
+                e = torch.exp(rel * float(-c64[b])).sum(1, dtype=torch.float64)
+                acc[:, b] = acc[:, b] * torch.exp((dmin - new_min) * float(-c64[b])) + e
+            dmin = new_min
+        lse = torch.log(acc) - dmin[:, None] * torch.as_tensor(c64, device=dev)[None, :]
+        out[q0:q0 + len(q)] = lse.cpu().numpy()
+    return out
+
+
+def _log_density(lse, n_train, bws, d):
+    """sklearn KernelDensity(gaussian).score_samples from the log-sum-exp of the kernel."""
+    bws = np.asarray(bws, dtype=np.float64)
+    return lse - np.log(n_train) - 0.5 * d * np.log(2 * np.pi) - d * np.log(bws)
+
+
+def _kde_scores_torch(X, bandwidth, dev):
+    """kde_scores (no leave-one-out) on a torch device: the 3-fold CV bandwidth search of
+    GridSearchCV(KernelDensity, cv=3) and score_samples, both exact over all pairs."""
+    n, d = X.shape
+    t0 = time.time()
+    if bandwidth == "cv":
+        base = _bandwidth(X, "scott")
+        grid = np.logspace(np.log10(base / 5), np.log10(base * 5), 12)
+        sizes = np.full(3, n // 3); sizes[:n % 3] += 1      # sklearn KFold(3), no shuffle
+        bounds = np.concatenate([[0], np.cumsum(sizes)])
+        fold_scores = []
+        for k in range(3):
+            te = slice(bounds[k], bounds[k + 1])
+            tr = np.r_[0:bounds[k], bounds[k + 1]:n]
+            lse = _lse_sq_dist(X[te], X[tr], grid, dev)
+            fold_scores.append(_log_density(lse, len(tr), grid, d).sum(axis=0))
+        mean = np.mean(fold_scores, axis=0)
+        bw = float(grid[int(np.argmax(mean))])              # first best, like GridSearchCV
+    else:
+        bw = _bandwidth(X, bandwidth) if isinstance(bandwidth, str) else float(bandwidth)
+    lse = _lse_sq_dist(X, X, [bw], dev)[:, 0]
+    logp = _log_density(lse, n, bw, d)
+    print(f"[{time.strftime('%H:%M:%S')}] KDE of {n:,} points on {dev} in {time.time() - t0:.0f}s",
+          flush=True)
+    return -logp, bw
+
+
+def rips_death_diameters(X):
+    """The finite death diameters of 0-dim Rips persistence = the edge weights of the
+    Euclidean minimum spanning tree (0-dim persistent homology is single-linkage
+    clustering). Returns them sorted ascending (n-1 values for n points)."""
+    from scipy.spatial.distance import pdist, squareform
+    from scipy.sparse.csgraph import minimum_spanning_tree
+    n = len(X)
+    if n < 3:
+        return np.array([0.0])
+    D = squareform(pdist(X))
+    mst = minimum_spanning_tree(D).toarray()
+    w = mst[mst > 0]
+    return np.sort(w)
+
+
+def rips_bandwidth(X, gamma=0.98):
+    """lookout v2 bandwidth: the gamma-quantile of the Rips death diameters. Proven to give
+    a consistent KDE under mild conditions, and robust to outliers (an upper quantile, not
+    the largest gap)."""
+    d = rips_death_diameters(X)
+    bw = float(np.quantile(d, gamma))
+    return bw if bw > 0 else float(np.quantile(d[d > 0], gamma)) if (d > 0).any() else 1e-6
+
+
+def _bandwidth(X, rule="scott"):
+    """Scott's or Silverman's rule-of-thumb bandwidth for a d-dim sample of size n."""
+    n, d = X.shape
+    std = np.std(X, axis=0).mean() + 1e-12
+    if rule == "silverman":
+        factor = (n * (d + 2) / 4.0) ** (-1.0 / (d + 4))
+    else:  # scott
+        factor = n ** (-1.0 / (d + 4))
+    return float(std * factor)
+
+
+def robust_standardize(X):
+    """Robust multivariate standardization (lookout v2): center on the median and whiten
+    with a robust covariance estimate, so the data has ~zero correlations and unit scale.
+    Falls back to median/MAD if the robust covariance is singular. More resistant to the
+    very outliers we are hunting than mean/std standardization."""
+    import warnings
+    import numpy.linalg as la
+    X = np.asarray(X, dtype=np.float64)
+    med = np.median(X, axis=0)
+    Xc = X - med
+    n, d = Xc.shape
+    # MinCovDet is unstable when d is large relative to n (determinant may increase,
+    # near-singular covariance). Use a high support fraction and a diagonal ridge, and
+    # fall back to the robust median/MAD whitening if it still fails.
+    try:
+        from sklearn.covariance import MinCovDet
+        # support_fraction >= (n+d+1)/(2n); use max(0.9, that) so the estimate is stable
+        sf = max(0.9, min(0.99, (n + d + 1) / (2 * n)))
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")               # silence the "determinant increased" note
+            cov = MinCovDet(random_state=0, support_fraction=sf).fit(Xc).covariance_
+        ridge = 1e-6 * np.trace(cov) / max(d, 1)          # scale-aware ridge
+        U = la.cholesky(la.inv(cov + ridge * np.eye(d))).T
+        Z = Xc @ U.T
+        if np.all(np.isfinite(Z)):
+            return Z
+    except Exception:
+        pass
+    # fallback: per-dimension robust scaling (median / MAD) -- always stable
+    mad = np.median(np.abs(Xc), axis=0) * 1.4826 + 1e-12
+    return Xc / mad
+
+
+def _fit_kde(X, bandwidth="scott", cv_grid=None, rips_gamma=0.98):
+    """Fit sklearn KernelDensity. bandwidth: 'scott'|'silverman'|'cv'|'rips'|float."""
+    from sklearn.neighbors import KernelDensity
+    if bandwidth == "rips":
+        bw = rips_bandwidth(X, rips_gamma)
+        return KernelDensity(kernel="gaussian", bandwidth=bw).fit(X), bw
+    if bandwidth == "cv":
+        from sklearn.model_selection import GridSearchCV
+        base = _bandwidth(X, "scott")
+        grid = cv_grid if cv_grid is not None else np.logspace(np.log10(base / 5),
+                                                               np.log10(base * 5), 12)
+        gs = GridSearchCV(KernelDensity(kernel="gaussian"), {"bandwidth": grid}, cv=3)
+        gs.fit(X)
+        return gs.best_estimator_, float(gs.best_params_["bandwidth"])
+    bw = _bandwidth(X, bandwidth) if isinstance(bandwidth, str) else float(bandwidth)
+    return KernelDensity(kernel="gaussian", bandwidth=bw).fit(X), bw
+
+
+def kde_scores(X, bandwidth="cv", leave_one_out=False, rips_gamma=0.98):
+    """Single-sample anomaly score = negative log-density. Higher = rarer = more anomalous.
+    bandwidth defaults to 'cv' (cross-validated) -- rule-of-thumb bandwidths (scott/
+    silverman) tend to over-smooth and miss grouped outliers. With leave_one_out=True each
+    point is scored against the density of the OTHER points, so tight outlier groups cannot
+    hide inside their own density (slower, O(n^2); worth it for small/medium n).
+    Returns (scores, bandwidth)."""
+    X = np.asarray(X, dtype=np.float64)
+    if not leave_one_out and bandwidth != "rips":
+        dev = _torch_device(len(X))
+        if dev is not None:
+            try:
+                return _kde_scores_torch(X, bandwidth, dev)
+            except RuntimeError as e:                         # e.g. GPU out of memory
+                print(f"KDE on {dev} failed ({e}); using sklearn", flush=True)
+    kde, bw = _fit_kde(X, bandwidth, rips_gamma=rips_gamma)
+    if not leave_one_out:
+        return -kde.score_samples(X), bw
+    # leave-one-out: density of each point under a KDE of all the others
+    from sklearn.neighbors import KernelDensity
+    n = len(X)
+    logp = np.empty(n)
+    # vectorised LOO via the kernel matrix would need O(n^2) memory; do it in blocks
+    for i in range(n):
+        other = KernelDensity(kernel="gaussian", bandwidth=bw).fit(np.delete(X, i, axis=0))
+        logp[i] = other.score_samples(X[i:i + 1])[0]
+    return -logp, bw
+
+
+def kde_ratio_scores(XA, XB, bandwidth="scott"):
+    """Two-sample score for each A-point = log p_A(x) - log p_B(x). Higher = dense in A but
+    rare in B. Returns (scores, bw_A, bw_B)."""
+    XA = np.asarray(XA, dtype=np.float64); XB = np.asarray(XB, dtype=np.float64)
+    kdeA, bwA = _fit_kde(XA, bandwidth)
+    kdeB, bwB = _fit_kde(XB, bandwidth)
+    return kdeA.score_samples(XA) - kdeB.score_samples(XA), bwA, bwB
+
+
+def _project(emb, dim, robust=False, rows=None):
+    """PCA to `dim`, then standardize the components. Standardizing AFTER PCA is essential
+    for KDE: raw PCA components have very different variances (PC1 huge, later ones tiny),
+    so a single global bandwidth would be dominated by PC1 and smear everything together
+    (symptom: a huge bandwidth and near-identical scores). Whitening the components gives
+    them comparable scale so the density is meaningful."""
+    if not robust:      # standardize + exact PCA without copying the embeddings (can be tens of GB)
+        import anomaly_kl                     # next to this file
+        n = len(emb) if rows is None else len(rows)
+        Xp = anomaly_kl.pca_lowmem(emb, min(dim, emb.shape[1], n), rows=rows, standardize=True)
+        return (Xp - Xp.mean(0)) / (Xp.std(0) + 1e-9)
+    from sklearn.decomposition import PCA
+    E = np.asarray(emb if rows is None else emb[rows], dtype=np.float64)
+    X = robust_standardize(E)
+    d = min(dim, X.shape[1], X.shape[0])
+    Xp = PCA(n_components=d, random_state=0).fit_transform(X)
+    # whiten the PCA components (unit variance each) so KDE's single bandwidth is balanced
+    return (Xp - Xp.mean(0)) / (Xp.std(0) + 1e-9)
+
+
+def gpd_anomaly_prob(scores, beta=0.90, cap_xi_nonpositive=True):
+    """lookout v2 thresholding. Fit a Generalized Pareto Distribution to the upper tail
+    (largest 1-beta) of the surprisals `scores` (= -log density), then return, per point,
+    the tail probability p_i = (1-beta) * P(S > s_i). Small p_i = anomalous. Unlike a fixed
+    top-fraction, this can flag ZERO points when the data is clean (no heavy upper tail).
+    The GPD shape xi is constrained <= 0 (the surprisals are bounded, so the limiting
+    distribution is Weibull-type)."""
+    from scipy.stats import genpareto
+    s = np.asarray(scores, dtype=np.float64)
+    n = len(s)
+    u = np.quantile(s, beta)                      # threshold: top (1-beta) tail
+    tail = s[s > u] - u
+    if len(tail) < 5:
+        return np.ones(n)                         # no usable tail -> nothing anomalous
+    if cap_xi_nonpositive:
+        # fit with xi <= 0 by searching; genpareto.fit gives c=xi
+        c, loc, scale = genpareto.fit(tail, floc=0)
+        if c > 0:                                 # constrain to non-positive shape
+            c = 0.0
+            scale = tail.mean()
+    else:
+        c, loc, scale = genpareto.fit(tail, floc=0)
+    p = np.ones(n)
+    over = s > u
+    p[over] = (1 - beta) * genpareto.sf(s[over] - u, c, loc=0, scale=scale)
+    return p
 
 
 if __name__ == "__main__":
